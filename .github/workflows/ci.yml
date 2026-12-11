@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: ["main", "master"]
 
+# One run per branch: a new push cancels the older run for the same branch, and a
+# push plus its pull request share a group so the same commit is not tested twice.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
