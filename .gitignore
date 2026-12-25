@@ -51,3 +51,4 @@ tests/user/llm-config.json
 
 # Local GUI service keys: created by scripts/generate_service_key.py
 /local-keys/
+tests/.test-service-key
