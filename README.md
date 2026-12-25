@@ -568,9 +568,32 @@ python api.py
 AUTOGUI_DRY_RUN=true python api.py
 ```
 
+### The GUI service key
+
+Every route of the REST API except `/api/healthz` takes a shared GUI service key in the
+`X-Service-Key` header, compared as bytes with `hmac.compare_digest`. The key is a single line of 43
+characters in `local-keys/service.key` at the repository root, mode 0600, gitignored. It is looked up
+in this order:
+
+1. `GUI_SERVICE_KEY` (the key itself, for a container or a unit test);
+2. `GUI_SERVICE_KEY_FILE` (a path to a key file);
+3. this repository's `local-keys/service.key`;
+4. the `OSScreenObserver` checkout beside it.
+
+`scripts/generate_service_key.py` creates the file if it is missing, refuses to write when git does not
+ignore it, never prints the key, and can `--rotate` or `--copy-from` another repository's key. A server
+with no key makes its own at start, so nothing runs without one.
+
+Host, Origin and `Sec-Fetch-Site` are checked before the key on every path, including the public ones, so
+a page from another origin cannot use a key it cannot have.
+
+**Limit:** the key is a file, so any program running as the same user can read it. It stops a browser on
+another origin and a caller that cannot read that file; it does not stop the user's own processes.
+
 ### Security and network bind address
 
-> **The REST API has no authentication and binds to loopback
+> **The REST API takes the GUI service key (X-Service-Key) on every route
+> except /api/healthz, and binds to loopback
 > (`127.0.0.1`) by default.**  Exposing it on other interfaces is an
 > explicit opt-in: set `AUTOGUI_API_HOST=0.0.0.0` only when the runtime
 > boundary (Docker container, VM, firewall) provides the network
@@ -1246,7 +1269,7 @@ self._register(
   excluded from git via `.gitignore`.
 - **Desktop control** — the agent operates at OS level: it can click anything and type
   anywhere.  Only run on machines and accounts where you accept this capability.
-- **REST API** — no authentication is enforced; the server binds to loopback
+- **REST API** — every route takes the GUI service key (`X-Service-Key`); the server binds to loopback
   (`127.0.0.1`) by default.  Setting `AUTOGUI_API_HOST=0.0.0.0` is the explicit
   opt-in for exposing the API on all interfaces (e.g. Docker, where the shipped
   `Dockerfile` sets it so published ports work) — a warning is logged whenever the

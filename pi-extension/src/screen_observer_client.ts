@@ -118,6 +118,7 @@ export class RestScreenObserverClient implements ScreenObserverClient {
   private disabledUntil = 0;
   private caps: Record<string, boolean> = { ...OSO_CAPABILITY_DEFAULTS };
   private capsFetched = false;
+  private key: string | null;
 
   private logger: Logger;
 
@@ -126,6 +127,8 @@ export class RestScreenObserverClient implements ScreenObserverClient {
     this.timeoutMs = Math.round((cfg.timeout_seconds ?? 2.0) * 1000);
     this._enabled = !!cfg.enabled;
     this.logger = logger;
+    // Every OSO route takes the GUI service key, from the environment or the key files. Never logged.
+    this.key = process.env.GUI_SERVICE_KEY ?? null;
   }
 
   get enabled(): boolean { return this._enabled; }
@@ -155,7 +158,10 @@ export class RestScreenObserverClient implements ScreenObserverClient {
       const res = await fetch(url, {
         method,
         signal: ctrl.signal,
-        headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+        headers: {
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...(this.key ? { "X-Service-Key": this.key } : {}),
+        },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
       if (!res.ok) {

@@ -10,6 +10,8 @@ hammering a down server.
 import logging
 import time
 
+import service_key
+
 logger = logging.getLogger(__name__)
 
 _COOLDOWN = 30.0
@@ -81,6 +83,9 @@ class ScreenObserverClient:
         self._timeout = float(cfg.get("timeout_seconds", 2.0))
         self._enabled = bool(cfg.get("enabled", False))
         self._disabled_until: float = 0.0
+        # Every OSO route takes the GUI service key. It is read from the environment or the key files,
+        # never from the config (which is user-editable and shared) and never logged.
+        self._key = self._load_key()
         # Cached result of /api/capabilities; populated on first is_available() call.
         self._caps: dict = dict(_CAP_DEFAULTS)
         self._caps_fetched: bool = False
@@ -98,6 +103,12 @@ class ScreenObserverClient:
         """
         return dict(self._caps)
 
+    @staticmethod
+    def _load_key() -> bytes | None:
+        """The key to send: the environment, then a named file, then this repo and its siblings."""
+        import service_key
+        return service_key.load_key(siblings=service_key.SIBLING_KEY_DIRS_BWU)
+
     def _cooled(self) -> bool:
         return time.monotonic() >= self._disabled_until
 
@@ -110,9 +121,11 @@ class ScreenObserverClient:
         try:
             import aiohttp
             async with aiohttp.ClientSession() as s:
+                headers = {service_key.HEADER: self._key.decode()} if self._key else {}
                 async with s.get(
                     f"{self._base}{path}",
                     params=params or {},
+                    headers=headers,
                     timeout=aiohttp.ClientTimeout(total=self._timeout),
                 ) as r:
                     if r.status == 200:
@@ -130,9 +143,11 @@ class ScreenObserverClient:
         try:
             import aiohttp
             async with aiohttp.ClientSession() as s:
+                headers = {service_key.HEADER: self._key.decode()} if self._key else {}
                 async with s.post(
                     f"{self._base}{path}",
                     json=body or {},
+                    headers=headers,
                     timeout=aiohttp.ClientTimeout(total=self._timeout),
                 ) as r:
                     if r.status == 200:

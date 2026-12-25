@@ -48,3 +48,6 @@ test-results/
 
 # Local LLM picker state — written by scripts/test-in-docker.sh
 tests/user/llm-config.json
+
+# Local GUI service keys: created by scripts/generate_service_key.py
+/local-keys/

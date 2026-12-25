@@ -120,6 +120,11 @@
     "show_token_counts": true,
     "history_file": "logs/history.jsonl"
   },
+  "server": {
+    "_comment": "Optional. allowed_hosts: Host names accepted besides loopback (DNS rebinding guard). cors: origins allowed to send the key from a browser. The key itself comes from local-keys/service.key or GUI_SERVICE_KEY.",
+    "allowed_hosts": [],
+    "cors": []
+  },
   "safety": {
     "command_confirm_delay_seconds": 5,
     "dry_run": false,

@@ -68,7 +68,7 @@ curl -s http://localhost:8002/api/task/3fa85f64-...
 | `AUTOGUI_CONFIG` | `config.json` | Path to the configuration file. If the file does not exist, the agent is configured from the `OPENWEBUI_*` variables below. An empty string means "no config file" and skips file loading entirely. |
 | `AUTOGUI_DRY_RUN` | `false` | Set to `true` to force all tasks through `DryRunAgent` — no desktop is touched, no OpenWebUI call is made. Useful for testing. |
 | `AUTOGUI_API_PORT` | `8002` | TCP port the API server listens on. |
-| `AUTOGUI_API_HOST` | `127.0.0.1` | Bind address for the API server. Binds to loopback by default. Set to `0.0.0.0` to explicitly opt in to exposing the API on all interfaces (e.g. Docker, where the container boundary provides isolation) — the API has no authentication, and a warning is logged whenever the bind address is not loopback. |
+| `AUTOGUI_API_HOST` | `127.0.0.1` | Bind address for the API server. Binds to loopback by default. Set to `0.0.0.0` to explicitly opt in to exposing the API on all interfaces (e.g. Docker, where the container boundary provides isolation) — every route takes the GUI service key (`X-Service-Key`), and a warning is logged whenever the bind address is not loopback. |
 | `OPENWEBUI_BASE_URL` | `http://localhost:3000` | OpenWebUI base URL (used when `config.json` is absent). |
 | `OPENWEBUI_API_KEY` | _(empty)_ | API key for OpenWebUI (used when `config.json` is absent). |
 | `OPENWEBUI_MODEL` | _(empty)_ | Model ID to use (used when `config.json` is absent). |
@@ -139,7 +139,13 @@ All responses include `"ok": true` on success or `"ok": false` with an `error` o
 
 Liveness probe. Always returns `200 OK` if the server is running.
 
-**Response**
+Without the service key it says only that one is required, so a healthcheck can use it:
+
+```json
+{"ok": true, "auth": "required"}
+```
+
+With `X-Service-Key` it gives the full details:
 
 ```json
 {
