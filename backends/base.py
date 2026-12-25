@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import perception
+
 logger = logging.getLogger(__name__)
 
 
@@ -839,8 +841,8 @@ class DesktopBackend:
         """
         if self._screen_observer is None:
             return None
-        from oso_text import build_text_bundle
-        return await build_text_bundle(
+        from perception import describe as _perception_describe
+        return await _perception_describe(
             self._screen_observer,
             window_index=window_index,
             include_sketch=include_sketch,
@@ -853,22 +855,16 @@ class DesktopBackend:
 
     async def describe_screen(self, window_index: int | None = None) -> dict:
         """
-        Return a rich description of the screen using OS Screen Observer.
+        Return a description of the screen using OS Screen Observer.
 
-        Fetches description (prose + OCR/VLM), ASCII sketch, and accessibility
-        structure in parallel to give callers the fullest possible picture of
-        what is currently on screen.  Returns an error dict if the observer is
-        not configured or not reachable.
+        This is ``perception.describe`` with the observer's defaults: one reader, one shape, so the
+        tool and the injected bundle cannot drift apart.  An error dict when the observer is not
+        configured or unreachable.
         """
         if self._screen_observer is None:
             return {"error": "screen_observer is not configured in config.json (set screen_observer.enabled=true)"}
-        import asyncio
-        description, sketch, structure = await asyncio.gather(
-            self._screen_observer.get_description(window_index=window_index),
-            self._screen_observer.get_sketch(window_index=window_index),
-            self._screen_observer.get_structure(window_index=window_index),
-        )
-        if description is None and sketch is None and structure is None:
+        bundle = await perception.describe(self._screen_observer, window_index=window_index)
+        if bundle is None:
             return {
                 "error": (
                     "OS Screen Observer is not reachable. "
@@ -876,14 +872,7 @@ class DesktopBackend:
                     "(in the OSScreenObserver directory)"
                 )
             }
-        result: dict = {}
-        if description:
-            result.update(description)
-        if sketch:
-            result["sketch"] = sketch.get("sketch") or sketch
-        if structure:
-            result["structure"] = structure.get("tree") or structure
-        return result
+        return bundle
 
     async def activate_window(
         self,
