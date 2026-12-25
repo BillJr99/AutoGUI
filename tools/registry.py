@@ -77,6 +77,8 @@ class ToolRegistry(
         self._denied: dict[str, str] = {}
         # The registry's own view of the world, for the risk table (never the model's words).
         self._last_observation: dict | None = None
+        self._pending_tool_name: str = ""
+        self._pending_arguments: dict = {}
         self._active_window: str | None = None
         self._real_browser_url: str | None = None
         self._subagent_gated: bool = False
@@ -354,12 +356,33 @@ class ToolRegistry(
         address = self._real_browser_url or self._browser_url()
         if address:
             context["browser_url"] = address
-        page = await self.page_elements()
-        if page:
-            context.setdefault("observation", {})["page_elements"] = page
+        target = await self.browser_target()
+        if target is not None:
+            context["browser_target"] = target
         if self._subagent_gated:
             context["subagent_gated"] = True
         return context
+
+    # The calls that need the real page element to judge. Everything else must not touch the browser.
+    _NEEDS_BROWSER_TARGET = frozenset({"browser_click", "browser_fill", "browser_press"})
+
+    def _browser_url(self) -> str | None:
+        """The browser backend's current address, if one is attached and reports it.
+
+        Playwright has no ``current_url``; its address arrives in a tool result and is kept in
+        ``_real_browser_url``. This stays for other backends, so it must never launch anything.
+        """
+        backend = getattr(self, "_browser_backend", None)
+        if backend is None:
+            return None
+        getter = getattr(backend, "current_url", None)
+        if getter is None:
+            return None
+        try:
+            value = getter() if not inspect.iscoroutinefunction(getter) else None
+        except Exception:
+            return None
+        return value if isinstance(value, str) else None
 
     async def real_active_window(self) -> str | None:
         """The active window from the backend right now, best-effort. None when it cannot be read."""
@@ -378,44 +401,6 @@ class ToolRegistry(
         if title:
             self._active_window = title
         return title or None
-
-    async def page_elements(self) -> list[dict]:
-        """The browser page's elements the risk table may match a selector against.
-
-        Read from the page itself with JavaScript (textContent, aria-label, id, name, type), never
-        from the model's arguments. An unreachable page returns an empty list, which makes a
-        selector the registry cannot resolve wait.
-        """
-        backend = getattr(self, "_browser_backend", None)
-        evaluate = getattr(backend, "eval_js", None) if backend is not None else None
-        if evaluate is None:
-            return []
-        script = (
-            "Array.from(document.querySelectorAll('a,button,input,select,textarea,[role]'))"
-            ".map(function(e){return {name:(e.textContent||'').trim().slice(0,80),"
-            "aria:e.getAttribute('aria-label'),id:e.id,type:e.type,"
-            "role:e.getAttribute('role')};})"
-        )
-        try:
-            out = await evaluate(script)
-        except Exception:
-            return []
-        value = out.get("value") if isinstance(out, dict) else None
-        return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
-
-    def _browser_url(self) -> str | None:
-        """The browser backend's current address, if a backend is attached."""
-        backend = getattr(self, "_browser_backend", None)
-        if backend is None:
-            return None
-        getter = getattr(backend, "current_url", None)
-        if getter is None:
-            return None
-        try:
-            value = getter() if not inspect.iscoroutinefunction(getter) else None
-        except Exception:
-            return None
-        return value
 
     def remember_observation(self, observation: dict) -> None:
         """Record the last observation, so the next risky call can be judged against it."""
@@ -743,6 +728,9 @@ class ToolRegistry(
 
         # Approval: a risky call waits for a person. It is queued, and the caller (the loop, the
         # controller, the REST API) gets a plain dict saying so; nothing has run.
+        # The tool being judged, so risk_context knows whether this call may look at the page.
+        self._pending_tool_name = tool_name
+        self._pending_arguments = arguments
         # One live context per call: the world can change between two probes.
         context = await self.risk_context()
         if _approved is None:
@@ -794,6 +782,30 @@ class ToolRegistry(
 
     def platform_summary(self) -> str:
         return platform_detect.summarize(self._platform_info)
+
+    async def browser_target(self) -> dict | None:
+        """The element the current call's selector really hits, read from the page itself.
+
+        Asked only for ``browser_click``/``browser_fill``/``browser_press``, because every other
+        call (fs_read, desktop_click, ...) must not wake the browser. ``describe`` never launches
+        one: with no page open it returns an error, which the risk table reads as "unknown" and
+        waits. Returns None when there is nothing to describe.
+        """
+        backend = getattr(self, "_browser_backend", None)
+        describe = getattr(backend, "describe", None) if backend is not None else None
+        if describe is None:
+            return None
+        pending_name = self._pending_tool_name
+        if pending_name not in self._NEEDS_BROWSER_TARGET:
+            return None
+        selector = str(self._pending_arguments.get("selector") or "")
+        if not selector:
+            return {"error": "no selector"}
+        try:
+            out = await describe(selector)
+        except Exception as e:
+            return {"error": f"describe failed: {e}"}
+        return out if isinstance(out, dict) else {"error": "describe returned nothing"}
 
     def backend_capabilities(self) -> dict:
         return dict(self._backend_caps)

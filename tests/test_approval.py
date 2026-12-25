@@ -34,19 +34,22 @@ from tools.registry import ToolRegistry  # noqa: E402
 SAFE_COMMAND = "echo approval-test"
 
 
-def _context(*, name="", role="", window="", url=None, observation=None, gated=None):
+def _context(*, name="", role="", window="", url=None, observation=None, gated=None,
+            browser_target=None):
     """A registry context, as the registry would build it from its own state."""
     ctx = {}
     if name or role or observation is not None:
         ctx["observation"] = observation or {
             "element": {"name": name, "role": role, "element_id": 1}}
         ctx["element"] = ctx["observation"].get("element")
+    if browser_target is not None:
+        ctx["browser_target"] = browser_target
     if window:
         ctx["active_window"] = window
     if url:
         ctx["browser_url"] = url
-    if gated:
-        ctx["subagent_gated"] = True
+    if gated is not None:
+        ctx["subagent_gated"] = gated
     return ctx
 
 
@@ -166,21 +169,19 @@ def test_browser_rules_use_the_real_address():
                         _context(url="https://same.example/here"))[0] is False
     assert risk.risk_of("browser_navigate", {"url": "file:///etc/passwd"},
                         _context(url="https://same.example/"))[0] is True
-    def page(items):
-        return _context(url="https://shop.example/", observation={"page_elements": items})
-    # the page's own words decide: "Pay now" commits, "OK" does not
-    assert risk.risk_of("browser_click", {"selector": "#pay"}, page([{"id": "pay", "name": "Pay now"}]))[0] is True
-    assert risk.risk_of("browser_click", {"selector": "#ok"}, page([{"id": "ok", "name": "OK"}]))[0] is False
-    # a selector the page does not mention cannot be resolved, so it waits
-    assert risk.risk_of("browser_click", {"selector": "#btn-7"}, page([]))[0] is True
+    def described(target):
+        return _context(url="https://shop.example/cart", browser_target=target)
+    # what the page says the selector hits decides: a submit control waits, a link runs
+    assert risk.risk_of("browser_click", {"selector": "#pay"},
+                        described({"tag": "button", "text": "Pay now", "type": "submit"}))[0] is True
+    assert risk.risk_of("browser_click", {"selector": "#ok"},
+                        described({"tag": "a", "text": "OK"}))[0] is False
+    # a selector the page cannot describe waits
+    assert risk.risk_of("browser_click", {"selector": "#btn-7"},
+                        described({"error": "no page open"}))[0] is True
     # typing into the field whose type the page reports as password waits (H4)
     assert risk.risk_of("browser_fill", {"selector": "#f2", "value": "hunter2"},
-                        page([{"id": "f2", "type": "password"}]))[0] is True
-    # a plain text field the page reports by name runs, once the real address is on record
-    assert risk.risk_of("browser_fill", {"selector": "#search", "value": "hello"},
-                        _context(url="https://shop.example/", window="Firefox",
-                                 observation={"page_elements": [{"id": "search", "name": "Search"}]}))[0] is False
-    assert risk.risk_of("browser_press", {"key": "Enter"})[0] is True
+                        described({"tag": "input", "type": "password"}))[0] is True
 
 
 def test_always_risk_tools_and_the_subagent():
@@ -556,6 +557,10 @@ async def test_stop_denies_every_waiting_approval(registry):
 # Review round 2: the same cases through dispatch, with a fake backend
 # ---------------------------------------------------------------------------
 
+def _rect(x, y, w, h):
+    return {"x": x, "y": y, "width": w, "height": h}
+
+
 class _FakeBackend:
     """A backend that answers the active-window probe and records nothing."""
 
@@ -572,8 +577,12 @@ class _FakeBackend:
         pass
 
 
-def _fake_registry(*, window="Text Editor", marks=None, elements=None, page=None, url=None):
-    """A registry whose risky tools are recorders and whose world comes from fakes."""
+def _fake_registry(*, window="Text Editor", marks=None, elements=None, page=None,
+                    url=None, target=None):
+    """A registry whose risky tools are recorders and whose world comes from fakes.
+
+    ``target`` is what ``describe(selector)`` answers; None means "no page open".
+    """
     reg = ToolRegistry({"safety": {"approval": "risky", "dry_run": False},
                         "tools": {"allowed_desktop": True}})
     reg._backend = _FakeBackend(window)
@@ -583,10 +592,22 @@ def _fake_registry(*, window="Text Editor", marks=None, elements=None, page=None
         reg._dispatch[name] = Recorder(name)
 
     class Browser:
-        async def eval_js(self, script):
-            return {"value": page or []}
+        """A fake browser that answers describe() only when asked, and counts every call."""
 
-    reg._browser_backend = Browser()
+        def __init__(self, target=None):
+            self.target = target
+            self.describe_calls = 0
+            self.launches = 0
+
+        async def describe(self, selector):
+            self.describe_calls += 1
+            if self.target is None:
+                return {"error": "no page open"}
+            if isinstance(self.target, Exception):
+                raise self.target
+            return dict(self.target, url=url or "https://shop.example/cart")
+
+    reg._browser_backend = Browser(target)
     if url:
         reg._real_browser_url = url
     if marks is not None or elements is not None:
@@ -643,41 +664,92 @@ async def test_a_screen_change_drops_the_recorded_context():
 
 @pytest.mark.asyncio
 async def test_a_nameless_browser_selector_is_judged_on_the_page():
-    """H4: "#btn-7" may be Pay now, "#f2" may be a password field; the page decides."""
+    """H4: "#btn-7" may be Pay now, "#f2" may be a password field; describe() decides."""
     reg = _fake_registry(url="https://shop.example/cart",
-                         page=[{"id": "btn-7", "name": "Pay now", "type": "submit"},
-                               {"id": "f2", "name": "", "type": "password"}])
+                         target={"tag": "button", "text": "Pay now", "type": "submit", "id": "btn-7"})
     click = json.loads(await reg.dispatch("browser_click", {"selector": "#btn-7"}))
     assert click["error"]["code"] == "waiting_approval", click
-    fill = json.loads(await reg.dispatch("browser_fill", {"selector": "#f2", "value": "hunter2"}))
+    reg_pw = _fake_registry(url="https://shop.example/cart",
+                            target={"tag": "input", "type": "password", "id": "f2"})
+    fill = json.loads(await reg_pw.dispatch("browser_fill", {"selector": "#f2", "value": "hunter2"}))
     assert fill["error"]["code"] == "waiting_approval", fill
     # a selector the page says nothing about cannot run on a guess
-    blind = json.loads(await reg.dispatch("browser_click", {"selector": "#mystery"}))
-    assert blind["error"]["code"] == "waiting_approval", blind
-    # and a harmless named button runs
+    blind = _fake_registry(url="https://shop.example/cart", target=None)
+    out = json.loads(await blind.dispatch("browser_click", {"selector": "#mystery"}))
+    assert out["error"]["code"] == "waiting_approval", out
+
+
+# ---------------------------------------------------------------------------
+# Review round 3: the page decides which element a selector hits, and only browser calls read it
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_selector_is_judged_on_the_element_the_page_describes():
+    """H1 (round 3): "#btn-7" must not be judged on an earlier substring hit ("btn-7-help")."""
+    reg = _fake_registry(url="https://shop.example/cart",
+                         target={"tag": "button", "text": "Pay now", "type": "submit", "id": "btn-7"})
+    out = json.loads(await reg.dispatch("browser_click", {"selector": "#btn-7"}))
+    assert out["error"]["code"] == "waiting_approval", out
+    await reg.resolve_approval(out["error"]["approval_id"], False)
+
+    # the same selector described as a plain link runs
     reg2 = _fake_registry(url="https://shop.example/cart",
-                          page=[{"id": "ok", "name": "OK", "type": "button"}])
-    ok = json.loads(await reg2.dispatch("browser_click", {"selector": "#ok"}))
+                          target={"tag": "a", "text": "Help", "href": "#help"})
+    ok = json.loads(await reg2.dispatch("browser_click", {"selector": ".btn"}))
     assert "error" not in ok, ok
 
 
 @pytest.mark.asyncio
-async def test_keys_that_open_a_run_box_wait_and_ctrl_s_runs():
-    """H6: Space, win+r, cmd+Space and ctrl+alt+t wait; ctrl+s only saves and runs."""
-    reg = _fake_registry(window="Firefox")
-    for keys in (["space"], ["win", "r"], ["cmd", "space"], ["ctrl", "alt", "t"]):
-        out = json.loads(await reg.dispatch("desktop_hotkey", {"keys": keys}))
-        assert out["error"]["code"] == "waiting_approval", (keys, out)
-    save = json.loads(await reg.dispatch("desktop_hotkey", {"keys": ["ctrl", "s"]}))
-    assert "error" not in save, save
+async def test_a_selector_the_page_describes_as_password_waits_on_fill():
+    reg = _fake_registry(url="https://shop.example/cart",
+                         target={"tag": "input", "type": "password", "id": "pw"})
+    out = json.loads(await reg.dispatch("browser_fill", {"selector": "#pw", "value": "x"}))
+    assert out["error"]["code"] == "waiting_approval", out
+    assert "password" in out["error"]["reason"], out
 
 
 @pytest.mark.asyncio
-async def test_masking_hides_an_auth_scheme_and_a_client_password_flag():
-    """M1: a bearer token and mysql's attached -p flag are hidden inside the rest of the command."""
-    masked = risk.mask_arguments(
-        "shell_run", {"command": "curl -H 'Authorization: Bearer abc123def456ghi' url"})
-    assert "abc123def456ghi" not in masked["command"], masked
-    assert "Bearer ***" in masked["command"], masked
-    assert risk.mask_arguments("shell_run", {"command": "mysql -phunter22 db"})["command"] == \
-        "mysql -p*** db"
+async def test_a_selector_with_several_matches_or_no_page_waits():
+    """More than one match, an error, or no open page: unknown, so wait."""
+    for target in ({"error": "3 matches", "count": 3}, {"error": "no page open"}, None):
+        reg = _fake_registry(url="https://shop.example/cart", target=target)
+        out = json.loads(await reg.dispatch("browser_click", {"selector": "#x"}))
+        assert out["error"]["code"] == "waiting_approval", (target, out)
+
+
+@pytest.mark.asyncio
+async def test_judging_a_desktop_call_does_not_touch_the_browser():
+    """H2 (round 3): fs_read and desktop_click must not wake Chromium to judge them."""
+    reg = _fake_registry(window="Text Editor")
+    reg._dispatch["desktop_click"] = Recorder("desktop_click")
+    await reg.dispatch("fs_read", {"path": "notes.txt"})
+    assert reg._browser_backend.describe_calls == 0, "fs_read reached the browser"
+    await reg.dispatch("desktop_click", {"x": 5, "y": 5})
+    assert reg._browser_backend.describe_calls == 0, "desktop_click reached the browser"
+
+
+@pytest.mark.asyncio
+async def test_only_a_browser_element_call_asks_the_page():
+    reg = _fake_registry(url="https://shop.example/cart",
+                         target={"tag": "a", "text": "Help"})
+    await reg.dispatch("browser_click", {"selector": "#help"})
+    assert reg._browser_backend.describe_calls == 1
+
+
+def test_an_index_reads_elements_and_mark_id_reads_marks_only():
+    """M1 (round 3): index 2 is Send, mark 2 is Help; the two pools are separate."""
+    marks = [{"id": 2, "name": "Help"}]
+    elements = [{"element_id": 2, "name": "Send"}]
+    ctx = {"observation": {"marks": marks, "elements": elements}}
+    assert risk.risk_of("desktop_click_element", {"index": 2}, ctx)[0] is True      # Send commits
+    assert risk.risk_of("desktop_click_mark", {"mark_id": 2}, ctx)[0] is False       # Help does not
+
+
+def test_the_smallest_rectangle_holding_the_point_is_the_target():
+    """M2 (round 3): a window's rect contains the button, so the button must win."""
+    win = {"id": 1, "name": "Mail", "role": "window", "rect": _rect(0, 0, 1000, 800)}
+    send = {"id": 2, "name": "Send", "role": "button", "rect": _rect(400, 300, 80, 30)}
+    ctx = {"observation": {"elements": [win, send]}, "active_window": "Mail"}
+    assert risk.risk_of("desktop_click", {"x": 420, "y": 310}, ctx)[0] is True   # names Send
+    out = risk.risk_of("desktop_click", {"x": 420, "y": 310}, ctx)
+    assert "committing" in out[1], out

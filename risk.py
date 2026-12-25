@@ -271,7 +271,9 @@ def _target_name(arguments: dict, context: dict) -> str:
         wanted = arguments.get("element_id")
     if wanted is None:
         wanted = arguments.get("index")
-    candidates = observation.get("marks") or observation.get("elements") or []
+    # mark_id looks only in marks; element_id and index only in elements. ``marks or elements``
+    # made an index match a mark and judged the wrong control.
+    candidates = observation.get("marks" if "mark_id" in arguments else "elements") or []
     if wanted is not None:
         for candidate in candidates:
             if str(candidate.get("id")) == str(wanted) \
@@ -280,18 +282,10 @@ def _target_name(arguments: dict, context: dict) -> str:
                 return _text(candidate.get("name"), candidate.get("role"), candidate.get("description"))
         # the id was addressed and is not in the observation: unresolved, so the caller waits
         return ""
-    # A browser target can only be resolved from the page the registry really read.
-    for key in ("selector", "text", "xpath", "element_name"):
-        value = arguments.get(key)
-        if value and isinstance(value, str):
-            for candidate in (observation.get("page_elements") or []):
-                wanted = value.strip().lstrip("#")
-                haystack = _text(candidate.get("name"), candidate.get("text"), candidate.get("selector"),
-                                candidate.get("id"), candidate.get("role"))
-                if wanted and (wanted.lower() in haystack.lower()):
-                    # the page's own words for this element, plus its type (password or not)
-                    return _text(haystack, candidate.get("type"))
-            return ""
+    # A browser target is not matched here at all: the page itself answers which element its selector
+    # hits (``context["browser_target"]``, from describe()). A Python substring match would judge a
+    # different element than Playwright clicks.
+
     # A coordinate click: the element whose rectangle holds the point, and no other.
     point = (arguments.get("x"), arguments.get("y"))
     if point[0] is not None and point[1] is not None:
@@ -300,29 +294,38 @@ def _target_name(arguments: dict, context: dict) -> str:
             rect = _rect_of(under)
             if rect is not None and _point_inside(point, rect):
                 return _text(under.get("name"), under.get("role"))
-        for candidate in candidates:
-            rect = _rect_of(candidate)
-            if rect is not None and _point_inside(point, rect):
-                return _text(candidate.get("name"), candidate.get("role"), candidate.get("description"))
-        return ""
+        # The smallest rectangle holding the point wins: a window's rect contains the button in it,
+        # so the first hit would name the window rather than the control under the pointer.
+        hits = [(rect, c) for rect, c in ((_rect_of(c), c) for c in candidates)
+                if rect is not None and _point_inside(point, rect)]
+        if not hits:
+            return ""
+        rect, candidate = min(hits, key=lambda item: item[0][2] * item[0][3])
+        return _text(candidate.get("name"), candidate.get("role"), candidate.get("description"))
     return ""
 
 def _browser_element_risk(name: str, args: dict, ctx: dict, target: str) -> tuple[bool, str]:
-    """Judge a browser click or fill against the element the page itself reports.
+    """Judge a browser call on the element the page itself says its selector hits.
 
-    ``target`` is the page's own description of the element the selector hit, so a nameless
-    selector ("#btn-7") is still judged on what the page says about it, never on the model's guess.
+    ``ctx["browser_target"]`` comes from ``describe(selector)``, which uses the same engine Playwright
+    clicks with (``locator(selector).first``), so what is judged is what will be clicked. No target, an
+    error, or more than one match means unknown, and unknown waits. A submitting control and a password
+    box always wait.
     """
     if not ctx.get("browser_url"):
         return True, "the browser's real address is unknown"
-    if not target:
-        return True, f"the {name} selector matched nothing on the page"
-    page = (ctx.get("observation") or {}).get("page_elements") or []
-    matched = [c for c in page if str(c.get("id") or "") == str(args.get("selector") or "").lstrip("#")]
-    typed_password = any(str(c.get("type", "")).lower() == "password" for c in matched)
-    if typed_password and name == "browser_fill":
+    element = ctx.get("browser_target")
+    if not isinstance(element, dict) or element.get("error"):
+        return True, "the selector could not be described on the page"
+    fields = _text(element.get("text"), element.get("parent_text"), element.get("aria"),
+                   element.get("title"), element.get("value"))
+    kind = str(element.get("tag") or "").lower()
+    role_type = str(element.get("type") or "").lower()
+    if name == "browser_fill" and role_type == "password":
         return True, "the selector is a password field"
-    if _COMMIT_RE.search(target):
+    if role_type == "submit" or kind == "button":
+        return True, "the selector submits a form"
+    if _COMMIT_RE.search(fields):
         return True, "the target is named a committing word"
     return False, ""
 
@@ -379,17 +382,17 @@ def risk_of(tool_name: str, arguments: dict, context: dict | None = None) -> tup
         element = ctx.get("element")
         if isinstance(element, dict):
             target = _text(target, element.get("name"), element.get("role"))
-        page = (ctx.get("observation") or {}).get("page_elements") or []
-        wanted = str(args.get("selector") or args.get("element_name") or "").strip().lstrip("#")
-        on_password = any(
-            str(c.get("id") or "") == wanted and str(c.get("type") or "").lower() == "password"
-            for c in page
-        )
-        if _password_field(args) or on_password or _PASSWORD_HINT.search(target):
+        # The page's own answer for this selector decides: describe() used the same engine the click
+        # would. A fill the page says nothing about waits rather than typing blind into a guess.
+        described = ctx.get("browser_target")
+        if isinstance(described, dict):
+            if not described.get("error") and str(described.get("type") or "").lower() == "password":
+                return True, "typing into a password field"
+        elif described is not None:
+            return True, "the selector could not be described on the page"
+        if _password_field(args) or _PASSWORD_HINT.search(target):
             return True, "typing into a password field"
-        # A browser fill with no page element behind its selector is not resolvable: the page may hold
-        # a password box the registry cannot see from a bare id, so it waits rather than guessing.
-        if name == "browser_fill" and args.get("selector") and not target:
+        if name == "browser_fill" and args.get("selector") and described is None:
             return True, "the selector matched nothing on the page"
         typed = str(args.get("text", args.get("value", "")))
         if re.search(r"[\r\n\t]", typed):

@@ -41,6 +41,17 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+# What describe() reads off one element. Text and attributes only; the reply shape is the risk
+# table's browser_target. Kept at module level so a test can import them.
+DESCRIBE_SCRIPT = (
+    "e => ({tag: e.tagName.toLowerCase(), text: (e.textContent || '').trim(),"
+    " aria: e.getAttribute('aria-label'), id: e.id, name: e.name,"
+    " type: e.type, value: e.value, title: e.title})"
+)
+PARENT_TEXT_SCRIPT = (
+    "e => { const p = e.closest('button,a,label'); return p ? (p.textContent || '').trim() : null; }"
+)
+
 class BrowserBackend:
     """Singleton-ish wrapper around a single Playwright Chromium page."""
 
@@ -213,6 +224,34 @@ class BrowserBackend:
     # ------------------------------------------------------------------
     # Observation
     # ------------------------------------------------------------------
+
+    async def describe(self, selector: str) -> dict:
+        """What the page says about the element *selector* really hits.
+
+        Uses the same engine as ``click``/``fill`` (``locator(selector).first``), so a ``text=``
+        or ``:has-text()`` selector resolves exactly as it would when clicked. It never calls
+        ``_ensure()``: with no page open there is nothing to describe, and describing must not
+        launch a browser. Zero matches, an error, or more than one match means "unknown".
+        """
+        page = self._page
+        if page is None:
+            return {"error": "no page open"}
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            if count != 1:
+                return {"error": f"{count} matches", "count": count}
+            handle = locator.first
+            fields = await handle.evaluate(DESCRIBE_SCRIPT)
+            parent = await handle.evaluate(PARENT_TEXT_SCRIPT)
+            if isinstance(fields, dict):
+                if isinstance(parent, str) and parent:
+                    fields["parent_text"] = parent
+                fields["url"] = page.url
+                return fields
+            return {"error": "describe returned no fields"}
+        except Exception as e:
+            return {"error": f"describe {selector!r} failed: {e}"}
 
     async def get_text(self, selector: str = "", max_chars: int = 50000) -> dict:
         err = await self._ensure()
