@@ -116,7 +116,7 @@ def _b64_decode(b64: str) -> bytes:
         return b""
 
 
-async def _await_approval(agent: "Agent", pending: dict, event_yield) -> tuple[str | None, str]:
+async def _await_approval(agent: "Agent", pending: dict) -> tuple[str | None, str]:
     """Wait for one approval to be answered.
 
     Returns ``(message, result)``: *message* is what the model is told (``None`` when the call ran),
@@ -146,22 +146,19 @@ async def _await_approval(agent: "Agent", pending: dict, event_yield) -> tuple[s
             ), approved_result
         answered = [e for e in registry.pending_approvals() if e["approval_id"] == approval_id]
         if not answered:
-            # it was answered: approved calls run themselves, denied ones are recorded
+            # It left the queue. A denied one is recorded; an approved one runs as a task in
+            # ``registry._running``, so its finished result must be awaited rather than read
+            # from the (still empty) result record and mistaken for "{}".
             denied = registry.denied_reason(approval_id)
             if denied:
-                reason = denied
                 return (
-                    f"[Approval {approval_id} for {pending['tool_name']} was {reason}. The call "
+                    f"[Approval {approval_id} for {pending['tool_name']} was {denied}. The call "
                     f"did not run. Choose another way, or ask the user.]"
                 ), approved_result
-            # answered and not denied: the call ran, and its result is recorded for this wait
+            running = getattr(registry, "_running", {}).get(approval_id)
+            if running is not None:
+                return None, await running
             return None, registry.approved_result(approval_id)
-        if event_yield is not None:
-            event_yield(AgentEvent(
-                kind="approval_request",
-                content=f"{pending['tool_name']} needs approval: {pending['reason']}",
-                data=dict(pending, call_id=pending.get("call_id", "")),
-            ))
         await asyncio.sleep(1.0)
 
 
@@ -200,16 +197,17 @@ async def _run_tool(agent: "Agent", tool_name: str, args: dict, call_id: str,
     if pending is None:
         return result_json, True
 
-    # H2: one event kind, built once, with the contract's fields.
-    event = _approval_event(pending, call_id)
+    # H2: the request is yielded once, here, before the wait. The streaming path passes a live
+    # sink, so the person sees it while the call still waits; the old shape collected events and
+    # yielded them after the wait, so every risky call there timed out unseen.
     if event_yield is not None:
-        event_yield(event)
-    outcome, approved_result = await _await_approval(agent, pending, event_yield)
+        event_yield(_approval_event(pending, call_id))
+    outcome, approved_result = await _await_approval(agent, pending)
     if outcome is not None:
         local_history.append({"role": "user", "content": outcome})
         return "", False
-    # approved: the call ran, so the step continues with its result
     return approved_result, True
+
 
 
 def _approval_event(pending: dict, call_id: str) -> AgentEvent:
@@ -2170,6 +2168,9 @@ class Agent(
                     logger.debug("[agent] pre-action window snapshot failed: %s", e)
                     pre_windows = None
 
+            # H2: an approval request is yielded live, from the dispatch that raised it, so the
+            # person sees it while the call still waits.
+            event_queue: asyncio.Queue = asyncio.Queue()
             for tc in tool_calls:
                 tool_name = (tc.get("function") or {}).get("name") or "unknown"
                 call_id = tc.get("id", "")
@@ -2238,23 +2239,37 @@ class Agent(
                             )
                         })
 
-                # H1: a pause, stop, hand-over or redirect that arrived mid-step.
+                # H1: a pause, stop, hand-over or redirect that arrived mid-step. ``stopped`` and
+                # ``handed over`` have no dedicated event kind, so they fall back to ``done`` rather
+                # than yielding nothing at all.
                 control_reason = await _check_control(self)
                 if control_reason is not None:
-                    yield _control_event(self._control, control_reason)
+                    yield _control_event(self._control, control_reason) or AgentEvent(
+                        kind="done", content=control_reason,
+                        data={"finish_reason": control_reason})
                     return
 
-                # Execute the tool (skip if blocked by coherence check).
+                # Execute the tool (skip if blocked by coherence check). The request event is
+                # yielded live from _run_tool, so the person sees it before the wait.
                 if result_json is None:
-                    streamed: list = []
-                    result_json, keep_going = await _run_tool(
-                        self, tool_name, args, call_id,
-                        streamed.append, self._history)
-                    for event in streamed:
-                        yield event
+                    # H2: the request must reach the reader while the call still waits. Run the
+                    # dispatch-and-wait as a task and yield queued events until it finishes.
+                    tool_task = asyncio.ensure_future(_run_tool(
+                        self, tool_name, args, call_id, event_queue.put_nowait, self._history))
+                    while not tool_task.done():
+                        getter = asyncio.ensure_future(event_queue.get())
+                        _done, _ = await asyncio.wait({getter, tool_task},
+                                                   return_when=asyncio.FIRST_COMPLETED)
+                        if getter.done():
+                            yield getter.result()
+                        else:
+                            getter.cancel()
+                    while not event_queue.empty():
+                        yield event_queue.get_nowait()
+                    result_json, keep_going = tool_task.result()
                     if not keep_going:
                         # a denial or a timeout: the model is told, and the step ends. An approval
-                        # is not this case — _run_tool returns the approved call's result and the
+                        # is not this case: _run_tool returns the approved call's result and the
                         # loop carries on with it.
                         return
 

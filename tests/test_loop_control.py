@@ -43,6 +43,7 @@ class GateRegistry:
         self.waiting: list[dict] = []
         self.denied: dict[str, str] = {}
         self.answers: list[tuple[str, bool]] = []
+        self._running: dict = {}
 
     @property
     def schemas(self):
@@ -76,9 +77,13 @@ class GateRegistry:
         if not approved:
             self.denied[approval_id] = "denied"
             return {"ok": False, "denied": True}
+        task = asyncio.get_event_loop().create_task(self._slow_run(entry))
+        self._running[approval_id] = task
         self.waiting.remove(entry)
-        self.calls.append((entry["tool_name"], entry["args"]))
-        return {"ok": True, "result": json.dumps({"ok": True, "tool": entry["tool_name"]})}
+        try:
+            return {"ok": True, "result": await task}
+        finally:
+            self._running.pop(approval_id, None)
 
     def pending_approvals(self):
         return [dict(e) for e in self.waiting]
@@ -95,6 +100,12 @@ class GateRegistry:
             self.denied[entry["approval_id"]] = reason
         self.waiting.clear()
         return count
+
+    async def _slow_run(self, entry):
+        """The approved call runs as its own task, so the loop can await it."""
+        await asyncio.sleep(getattr(self, "run_delay", 0))
+        self.calls.append((entry["tool_name"], entry["args"]))
+        return json.dumps({"ok": True, "tool": entry["tool_name"]})
 
     def risk_context(self):
         return {}
@@ -368,3 +379,75 @@ async def test_an_approved_calls_result_is_fed_back(tmp_path):
     # the approved call's result is what the model saw
     tool_msgs = [m for m in agent.history if m.get("role") == "tool"]
     assert any("shell_run" in m.get("content", "") for m in tool_msgs)
+
+
+# ---------------------------------------------------------------------------
+# Review round 2: an approved call's result, and a request seen while it waits
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_an_approved_slow_call_from_another_task_reaches_the_model(tmp_path):
+    """H1: the loop awaits the running task, so a slow approved tool is not read as "{}"."""
+    registry = GateRegistry()
+    registry.run_delay = 0.4          # the tool takes real time after the yes
+    agent, client = _agent(tmp_path, registry)
+    client.queue(make_tool_call("shell_run", {"command": "echo loop-control-test"}, call_id="c1"))
+    client.queue(make_assistant_text("done"))
+
+    async def _drive():
+        async for _ in agent.run("run something"):
+            pass
+
+    task = asyncio.create_task(_drive())
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        if registry.waiting:
+            break
+    approval_id = registry.waiting[0]["approval_id"]
+    answered = asyncio.create_task(registry.resolve_approval(approval_id, True))
+    await asyncio.sleep(0.1)          # the call is now running, its result not yet recorded
+    assert registry.calls == [], "the tool has not finished"
+    await answered
+    await task
+    assert registry.calls == [("shell_run", {"command": "echo loop-control-test"})], registry.calls
+    tool_msgs = [m for m in agent.history if m.get("role") == "tool"]
+    assert any("shell_run" in m.get("content", "") for m in tool_msgs)
+
+
+@pytest.mark.asyncio
+async def test_the_stream_reader_can_approve_after_reading_the_request(tmp_path):
+    """H2: the request reaches the reader before the wait ends, so a yes can follow it."""
+    registry = GateRegistry()
+    registry.run_delay = 0.6
+    agent, client = _agent(tmp_path, registry, stream=True)
+    client.queue_stream([
+        {"type": "meta", "id": "s", "model": "m", "created": 1},
+        {"type": "tool_call_delta", "index": 0, "id": "c1", "name": "shell_run",
+         "arguments": json.dumps({"command": "echo loop-control-test"})},
+        {"type": "finish", "finish_reason": "tool_calls"},
+    ])
+    client.queue_stream([
+        {"type": "meta", "id": "s", "model": "m", "created": 2},
+        {"type": "text_delta", "text": "done"},
+        {"type": "finish", "finish_reason": "stop"},
+    ])
+
+    seen: list[AgentEvent] = []
+    reader = asyncio.create_task(_collect_into(agent, "run something", seen))
+    # The reader must see the request while the call still waits.
+    deadline = asyncio.get_event_loop().time() + 3
+    while asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.02)
+        if any(e.kind == "approval_request" for e in seen):
+            break
+    assert any(e.kind == "approval_request" for e in seen), {e.kind for e in seen}
+    await registry.resolve_approval(seen[0].data["approval_id"] if False else
+                                    next(e.data["approval_id"] for e in seen
+                                         if e.kind == "approval_request"), True)
+    await reader
+    assert registry.calls == [("shell_run", {"command": "echo loop-control-test"})]
+
+
+async def _collect_into(agent, user_input, out):
+    async for event in agent.run(user_input):
+        out.append(event)
