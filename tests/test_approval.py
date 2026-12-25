@@ -104,7 +104,8 @@ def test_the_models_own_words_cannot_lower_the_risk():
 
 def test_the_contexts_target_name_is_what_is_judged():
     assert risk.risk_of("desktop_click", {"element_id": 1}, _context(name="Send"))[0] is True
-    assert risk.risk_of("desktop_click", {"element_id": 1}, _context(name="Cancel"))[0] is False
+    # an addressed id that the observation does not hold is unresolved, so it waits (H3b)
+    assert risk.risk_of("desktop_click", {"element_id": 99}, _context(name="Cancel"))[0] is True
 
 
 def test_a_target_by_mark_is_resolved_from_the_observation():
@@ -165,16 +166,20 @@ def test_browser_rules_use_the_real_address():
                         _context(url="https://same.example/here"))[0] is False
     assert risk.risk_of("browser_navigate", {"url": "file:///etc/passwd"},
                         _context(url="https://same.example/"))[0] is True
-    assert risk.risk_of("browser_click", {"element_id": 1},
-                        _context(name="delete-account", url="https://shop.example/"))[0] is True
-    # the click runs only when the registry has the page's real address on record
-    assert risk.risk_of("browser_click", {"element_id": 1},
-                        _context(name="continue", url="https://shop.example/cart"))[0] is False
-    assert risk.risk_of("browser_click", {"selector": "#continue"},
-                        _context(url="https://shop.example/cart"))[0] is False
-    # a selector that names a committing word still waits (H5)
-    assert risk.risk_of("browser_click", {"selector": "#delete-account"},
-                        _context(url="https://shop.example/cart"))[0] is True
+    def page(items):
+        return _context(url="https://shop.example/", observation={"page_elements": items})
+    # the page's own words decide: "Pay now" commits, "OK" does not
+    assert risk.risk_of("browser_click", {"selector": "#pay"}, page([{"id": "pay", "name": "Pay now"}]))[0] is True
+    assert risk.risk_of("browser_click", {"selector": "#ok"}, page([{"id": "ok", "name": "OK"}]))[0] is False
+    # a selector the page does not mention cannot be resolved, so it waits
+    assert risk.risk_of("browser_click", {"selector": "#btn-7"}, page([]))[0] is True
+    # typing into the field whose type the page reports as password waits (H4)
+    assert risk.risk_of("browser_fill", {"selector": "#f2", "value": "hunter2"},
+                        page([{"id": "f2", "type": "password"}]))[0] is True
+    # a plain text field the page reports by name runs, once the real address is on record
+    assert risk.risk_of("browser_fill", {"selector": "#search", "value": "hello"},
+                        _context(url="https://shop.example/", window="Firefox",
+                                 observation={"page_elements": [{"id": "search", "name": "Search"}]}))[0] is False
     assert risk.risk_of("browser_press", {"key": "Enter"})[0] is True
 
 
@@ -344,7 +349,7 @@ async def test_the_registrys_context_is_built_from_its_own_state(registry):
     registry.remember_observation({"element": {"name": "Send", "role": "button", "element_id": 7}})
     registry.remember_active_window("Terminal")
     registry.set_subagent_gated(True)
-    ctx = registry.risk_context()
+    ctx = await registry.risk_context()
     assert ctx["element"]["name"] == "Send"
     assert ctx["active_window"] == "Terminal"
     assert ctx["subagent_gated"] is True
@@ -365,7 +370,7 @@ async def test_a_marked_screenshot_becomes_the_context_for_a_mark_click(registry
 
     registry._dispatch["desktop_screenshot_marked"] = _marked
     assert "error" not in json.loads(await registry.dispatch("desktop_screenshot_marked", {}))
-    assert registry.risk_context()["observation"]["marks"][0]["name"] == "Send"
+    assert (await registry.risk_context())["observation"]["marks"][0]["name"] == "Send"
 
     registry._dispatch["desktop_click_mark"] = Recorder("desktop_click_mark")
     pending = json.loads(await registry.dispatch("desktop_click_mark", {"mark_id": 4}))
@@ -385,7 +390,7 @@ async def test_the_active_window_comes_from_a_real_tool_result(registry):
     registry._dispatch["desktop_list_windows"] = _windows
     registry._dispatch["desktop_type"] = Recorder("desktop_type")
     await registry.dispatch("desktop_list_windows", {})
-    assert registry.risk_context()["active_window"] == "Terminal"
+    assert (await registry.risk_context())["active_window"] == "Terminal"
     pending = json.loads(await registry.dispatch("desktop_type", {"text": "ls"}))
     assert pending["error"]["code"] == "waiting_approval"
     # and with a normal editor window the same typing runs
@@ -411,7 +416,7 @@ async def test_browser_navigation_reads_the_real_address(registry):
     registry._dispatch["browser_get_text"] = lambda selector="", max_chars=50000: browser.get_text()
     registry._dispatch["browser_navigate"] = Recorder("browser_navigate")
     await registry.dispatch("browser_get_text", {})
-    assert registry.risk_context()["browser_url"] == "https://shop.example/cart"
+    assert (await registry.risk_context())["browser_url"] == "https://shop.example/cart"
     same = json.loads(await registry.dispatch(
         "browser_navigate", {"url": "https://shop.example/checkout"}))
     assert "error" not in same, same
@@ -545,3 +550,134 @@ async def test_stop_denies_every_waiting_approval(registry):
     assert _shell(registry).calls == []
     assert registry.denied_reason(first["error"]["approval_id"]) == "stopped"
     assert registry.denied_reason(second["error"]["approval_id"]) == "stopped"
+
+
+# ---------------------------------------------------------------------------
+# Review round 2: the same cases through dispatch, with a fake backend
+# ---------------------------------------------------------------------------
+
+class _FakeBackend:
+    """A backend that answers the active-window probe and records nothing."""
+
+    def __init__(self, title="Text Editor"):
+        self.title = title
+        self.windows = [{"title": title, "app": "editor", "active": True}]
+
+    async def get_active_window(self):
+        # the live answer follows the backend's own title
+        self.windows[0] = {"title": self.title, "app": "editor", "active": True}
+        return {"found": True, "window": self.windows[0]}
+
+    def invalidate_cache(self):
+        pass
+
+
+def _fake_registry(*, window="Text Editor", marks=None, elements=None, page=None, url=None):
+    """A registry whose risky tools are recorders and whose world comes from fakes."""
+    reg = ToolRegistry({"safety": {"approval": "risky", "dry_run": False},
+                        "tools": {"allowed_desktop": True}})
+    reg._backend = _FakeBackend(window)
+    for name in ("desktop_click", "desktop_click_mark", "desktop_click_element",
+                 "desktop_type", "desktop_hotkey", "browser_click", "browser_fill",
+                 "browser_navigate", "browser_get_text", "fs_read"):
+        reg._dispatch[name] = Recorder(name)
+
+    class Browser:
+        async def eval_js(self, script):
+            return {"value": page or []}
+
+    reg._browser_backend = Browser()
+    if url:
+        reg._real_browser_url = url
+    if marks is not None or elements is not None:
+        observation = {}
+        if marks is not None:
+            observation["marks"] = marks
+        if elements is not None:
+            observation["elements"] = elements
+        reg.remember_observation(observation)
+    return reg
+
+
+@pytest.mark.asyncio
+async def test_a_coordinate_click_after_a_find_needs_the_point_to_be_inside():
+    """H3a: find "logo", then click elsewhere: the stale element must not make it safe."""
+    reg = _fake_registry(elements=[{"element_id": 1, "name": "logo", "role": "image",
+                                    "x": 0, "y": 0, "width": 50, "height": 50}])
+    # the click changes the screen, so its own judgement drops the recorded element: a bare
+    # coordinate click with no element under the point waits (H3c as well as H3a)
+    outside = json.loads(await reg.dispatch("desktop_click", {"x": 900, "y": 700}))
+    assert outside["error"]["code"] == "waiting_approval", outside
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_mark_or_index_waits():
+    """H3b: an id the observation does not hold is unresolved, and unresolved waits."""
+    reg = _fake_registry(marks=[{"id": 4, "name": "OK"}])
+    mark = json.loads(await reg.dispatch("desktop_click_mark", {"mark_id": 99}))
+    assert mark["error"]["code"] == "waiting_approval", mark
+    index = json.loads(await reg.dispatch("desktop_click_element", {"index": 99}))
+    assert index["error"]["code"] == "waiting_approval", index
+    # mark id 0 is a real target, not "falsy", so it is looked up like any other
+    zero = json.loads(await reg.dispatch("desktop_click_mark", {"mark_id": 0}))
+    assert zero["error"]["code"] == "waiting_approval", zero
+    found = json.loads(await reg.dispatch("desktop_click_mark", {"mark_id": 4}))
+    assert "error" not in found, found
+
+
+@pytest.mark.asyncio
+async def test_a_screen_change_drops_the_recorded_context():
+    """H3c: after a click the observation and window are stale, so the next call must re-read."""
+    reg = _fake_registry(marks=[{"id": 4, "name": "Send"}], window="Terminal")
+    before = json.loads(await reg.dispatch("desktop_click_mark", {"mark_id": 4}))
+    assert before["error"]["code"] == "waiting_approval"
+    await reg.resolve_approval(before["error"]["approval_id"], True)
+    # the approved click ran and changed the screen: the mark and the window are gone
+    ctx = await reg.risk_context()
+    assert "observation" not in ctx or not ctx["observation"].get("marks"), ctx
+    # and the active window is asked of the backend, not left over from the click
+    reg._backend.title = "Text Editor"
+    ctx = await reg.risk_context()
+    assert ctx["active_window"] == "Text Editor", ctx
+
+
+@pytest.mark.asyncio
+async def test_a_nameless_browser_selector_is_judged_on_the_page():
+    """H4: "#btn-7" may be Pay now, "#f2" may be a password field; the page decides."""
+    reg = _fake_registry(url="https://shop.example/cart",
+                         page=[{"id": "btn-7", "name": "Pay now", "type": "submit"},
+                               {"id": "f2", "name": "", "type": "password"}])
+    click = json.loads(await reg.dispatch("browser_click", {"selector": "#btn-7"}))
+    assert click["error"]["code"] == "waiting_approval", click
+    fill = json.loads(await reg.dispatch("browser_fill", {"selector": "#f2", "value": "hunter2"}))
+    assert fill["error"]["code"] == "waiting_approval", fill
+    # a selector the page says nothing about cannot run on a guess
+    blind = json.loads(await reg.dispatch("browser_click", {"selector": "#mystery"}))
+    assert blind["error"]["code"] == "waiting_approval", blind
+    # and a harmless named button runs
+    reg2 = _fake_registry(url="https://shop.example/cart",
+                          page=[{"id": "ok", "name": "OK", "type": "button"}])
+    ok = json.loads(await reg2.dispatch("browser_click", {"selector": "#ok"}))
+    assert "error" not in ok, ok
+
+
+@pytest.mark.asyncio
+async def test_keys_that_open_a_run_box_wait_and_ctrl_s_runs():
+    """H6: Space, win+r, cmd+Space and ctrl+alt+t wait; ctrl+s only saves and runs."""
+    reg = _fake_registry(window="Firefox")
+    for keys in (["space"], ["win", "r"], ["cmd", "space"], ["ctrl", "alt", "t"]):
+        out = json.loads(await reg.dispatch("desktop_hotkey", {"keys": keys}))
+        assert out["error"]["code"] == "waiting_approval", (keys, out)
+    save = json.loads(await reg.dispatch("desktop_hotkey", {"keys": ["ctrl", "s"]}))
+    assert "error" not in save, save
+
+
+@pytest.mark.asyncio
+async def test_masking_hides_an_auth_scheme_and_a_client_password_flag():
+    """M1: a bearer token and mysql's attached -p flag are hidden inside the rest of the command."""
+    masked = risk.mask_arguments(
+        "shell_run", {"command": "curl -H 'Authorization: Bearer abc123def456ghi' url"})
+    assert "abc123def456ghi" not in masked["command"], masked
+    assert "Bearer ***" in masked["command"], masked
+    assert risk.mask_arguments("shell_run", {"command": "mysql -phunter22 db"})["command"] == \
+        "mysql -p*** db"

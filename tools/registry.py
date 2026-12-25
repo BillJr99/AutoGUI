@@ -334,27 +334,74 @@ class ToolRegistry(
             return True, "safety.approval is each: every call waits"
         return risk.risk_of(tool_name, arguments, context)
 
-    def risk_context(self) -> dict:
-        """What the risk table may read about the world, from this registry's own state.
+    async def risk_context(self) -> dict:
+        """What the risk table may read about the world, from this registry's own live state.
 
         The model's own argument words are deliberately absent: a model that names its click "logo"
-        cannot make it safe. This is the last observation's element under the point or mark, the real
-        active window, and the browser's real address.
+        cannot make it safe. The active window is taken from memory when a recent observing call left
+        one and asked of the backend otherwise, so a call whose screen changed is never judged against
+        the previous call's window. A browser selector is looked up on the page itself (text,
+        aria-label, id, name, type), so a nameless selector cannot run on a guess.
         """
         context: dict = {}
         observation = self._last_observation
         if observation:
             context["observation"] = observation
             context["element"] = observation.get("element")
-        active = self._active_window
+        active = await self.real_active_window() or self._active_window
         if active:
             context["active_window"] = active
         address = self._real_browser_url or self._browser_url()
         if address:
             context["browser_url"] = address
+        page = await self.page_elements()
+        if page:
+            context.setdefault("observation", {})["page_elements"] = page
         if self._subagent_gated:
             context["subagent_gated"] = True
         return context
+
+    async def real_active_window(self) -> str | None:
+        """The active window from the backend right now, best-effort. None when it cannot be read."""
+        backend = getattr(self, "_backend", None)
+        getter = getattr(backend, "get_active_window", None) if backend is not None else None
+        if getter is None:
+            return None
+        try:
+            info = await getter()
+        except Exception:
+            return None
+        if not isinstance(info, dict) or not info.get("found"):
+            return None
+        win = info.get("window") or info
+        title = str(win.get("title") or "") if isinstance(win, dict) else ""
+        if title:
+            self._active_window = title
+        return title or None
+
+    async def page_elements(self) -> list[dict]:
+        """The browser page's elements the risk table may match a selector against.
+
+        Read from the page itself with JavaScript (textContent, aria-label, id, name, type), never
+        from the model's arguments. An unreachable page returns an empty list, which makes a
+        selector the registry cannot resolve wait.
+        """
+        backend = getattr(self, "_browser_backend", None)
+        evaluate = getattr(backend, "eval_js", None) if backend is not None else None
+        if evaluate is None:
+            return []
+        script = (
+            "Array.from(document.querySelectorAll('a,button,input,select,textarea,[role]'))"
+            ".map(function(e){return {name:(e.textContent||'').trim().slice(0,80),"
+            "aria:e.getAttribute('aria-label'),id:e.id,type:e.type,"
+            "role:e.getAttribute('role')};})"
+        )
+        try:
+            out = await evaluate(script)
+        except Exception:
+            return []
+        value = out.get("value") if isinstance(out, dict) else None
+        return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
     def _browser_url(self) -> str | None:
         """The browser backend's current address, if a backend is attached."""
@@ -386,6 +433,18 @@ class ToolRegistry(
         "desktop_get_active_window", "desktop_wait_for",
     })
 
+    # A call that changes the screen leaves the recorded observation stale: the next risky call
+    # must be judged on a fresh one, so these drop what was remembered.
+    # A call that changes the screen leaves the recorded observation and window stale. The drop
+    # happens AFTER the call (in _remember_real_observation), so the call itself is judged against
+    # what the observing tool last saw; a later click finds nothing and waits.
+    _STALE_AFTER = frozenset({
+        "desktop_click", "desktop_click_mark", "desktop_click_text", "desktop_click_element",
+        "desktop_type", "desktop_hotkey", "desktop_scroll", "desktop_launch",
+        "desktop_activate_window", "browser_navigate", "browser_click", "browser_fill",
+        "browser_press", "browser_close",
+    })
+
     def _remember_real_observation(self, tool_name: str, arguments: dict, result: Any) -> None:
         """Record what a call really saw, for the next risk judgement (H4).
 
@@ -395,6 +454,10 @@ class ToolRegistry(
         nothing, and a caller that never runs an observing tool leaves the context empty, which makes
         a context-dependent call wait.
         """
+        if tool_name in self._STALE_AFTER:
+            # the screen changed: what was remembered no longer describes it
+            self._last_observation = None
+            self._active_window = None
         if not isinstance(result, dict) or result.get("error"):
             return
         window = self._window_from_result(result)
@@ -680,8 +743,10 @@ class ToolRegistry(
 
         # Approval: a risky call waits for a person. It is queued, and the caller (the loop, the
         # controller, the REST API) gets a plain dict saying so; nothing has run.
+        # One live context per call: the world can change between two probes.
+        context = await self.risk_context()
         if _approved is None:
-            gate = self._approval_gate(tool_name, arguments, self.risk_context())
+            gate = self._approval_gate(tool_name, arguments, context)
             if gate is not None:
                 return json.dumps(gate)
 
