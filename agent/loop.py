@@ -40,6 +40,7 @@ import traceback
 from trace import TraceWriter
 from typing import Any, AsyncIterator, Callable
 
+import pictures
 import predicates
 import preflight
 from app_memory import AppMemory
@@ -100,6 +101,15 @@ def _redirect_text(control: ControlState) -> str | None:
         f"[Redirect] The user's latest message changes direction. Follow this instead of the "
         f"current plan: {instruction}"
     )
+
+def _b64_decode(b64: str) -> bytes:
+    """A screenshot's raw bytes, for the change hash. Empty on anything unexpected."""
+    import base64
+    try:
+        return base64.b64decode(b64, validate=False)
+    except Exception:
+        return b""
+
 
 def _pending_approval(result_json: str) -> dict | None:
     """The pending-approval block of a dispatch result, if it is one."""
@@ -432,7 +442,9 @@ class Agent(
         self._step_retry_counts: dict[str, int] = {}
         self._budget: BudgetTracker | None = None
         self._watchdog: Watchdog | None = None
-        self._last_screenshot_hash: bytes | None = None
+        self._last_screenshot_hash: str | None = None
+        # One picture budget per step; a new step makes a new batch.
+        self._step_pictures = pictures.PictureBatch()
 
         # Per-app memory store (failure histograms, success counts, notes).
         # Lives under <agent.memory.dir> (default ./memory) and survives
@@ -1157,6 +1169,10 @@ class Agent(
         # same set of preliminary read-only tools.
         if self._watchdog is not None:
             self._watchdog.reset()
+        # A new step gets a fresh picture budget and a fresh "last picture" (the model has not seen
+        # this step's screen yet).
+        self._step_pictures = pictures.PictureBatch()
+        self._last_screenshot_hash = None
 
         # Build artifact summary for the step prompt (one-line per artifact,
         # capped) so the executor knows what's already in the artifact store.
@@ -1574,13 +1590,39 @@ class Agent(
                             ),
                         })
                     elif self._vision_screenshots and shot_b64:
-                        local_history.append({
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": (
-                                        f"[Auto-screenshot AFTER "
+                        # The picture budget and the change gate: a step sends at most
+                        # MAX_PICTURES_PER_STEP pictures, and only when the screen actually changed. A
+                        # repeat of the same bytes is a note, not a second picture.
+                        raw = _b64_decode(shot_b64)
+                        changed = pictures.picture_changed(self._last_screenshot_hash, raw)
+                        if changed:
+                            self._last_screenshot_hash = pictures.picture_hash(raw)
+                        if not self._step_pictures.take("auto"):
+                            local_history.append({
+                                "role": "user",
+                                "content": (
+                                    f"[Picture budget: {pictures.MAX_PICTURES_PER_STEP} pictures "
+                                    f"already sent this step — no more are sent. Verify with text.]"
+                                ),
+                            })
+                        elif not changed:
+                            local_history.append({
+                                "role": "user",
+                                "content": (
+                                    "[Auto-screenshot: the screen is unchanged from the last picture "
+                                    "you saw. Issue STEP_DONE only if the step's expected outcome "
+                                    f"({step.expected!r}) is already met; otherwise verify with "
+                                    "desktop_find_text or desktop_get_window_text.]"
+                                ),
+                            })
+                        else:
+                            local_history.append({
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": (
+                                            f"[Auto-screenshot AFTER "
                                         f"{', '.join(sorted(state_changing))} — "
                                         f"compare this to the step's expected "
                                         f"outcome ({step.expected!r}).  Issue "
@@ -1594,10 +1636,10 @@ class Agent(
                                 },
                                 {
                                     "type": "image_url",
-                                    "image_url": {"url": "data:image/png;base64," + shot_b64},
-                                },
-                            ],
-                        })
+                                        "image_url": {"url": "data:image/png;base64," + shot_b64},
+                                    },
+                                ],
+                            })
                     else:
                         # Vision off OR no base64: still surface the
                         # path so the user has a saved file to inspect
