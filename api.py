@@ -863,9 +863,12 @@ async def resume_task(task_id: str):
 
 @app.post("/api/task/{task_id}/stop")
 async def stop_task(task_id: str):
-    """Stop is terminal. A running model call is dropped."""
+    """Stop is terminal. A running model call is dropped, and nothing a person had not answered runs."""
     task = _task_or_404(task_id)
     _task_control(task).request(ControlRequest.STOP)
+    registry = getattr(task.get("agent"), "_registry", None)
+    if registry is not None:
+        registry.deny_all("stopped")
     asyncio_task = _TASK_HANDLES.get(task_id)
     if asyncio_task and not asyncio_task.done():
         asyncio_task.cancel()

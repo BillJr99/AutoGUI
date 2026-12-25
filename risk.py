@@ -1,20 +1,32 @@
 """
 risk.py — which tool calls need a person to say yes first.
 
-One pure function, ``risk_of(tool_name, arguments) -> (risky, reason)``. It looks at the call, never at
-the screen text the model quotes back: a model that reads "Delete my photos" off the screen cannot
-lower the risk of the click that follows it.
+One pure function, ``risk_of(tool_name, arguments, context)``. It looks at the call, and at the
+**context the registry built from its own state**, never at the words the model put in its own
+arguments: a model that writes ``{"x": 5, "y": 5, "name": "logo"}`` cannot make a click harmless by
+naming it. Words from the model may raise the risk, never lower it.
 
-The table is by tool and by what the arguments say:
+``context`` is built by the registry from its own last observation, the real active window and the
+browser's real address. With no context there is nothing to judge, so the call waits: a caller that
+builds no context gets the safe answer.
+
+The table, by tool and by what the call plus the context say. Every name here is one the registry
+really registers; a test compares this module's lists against the schemas.
 
 * ``shell_run`` and ``desktop_launch`` always;
-* a file write or delete (``fs_write``, ``fs_delete``, any tool whose name says so);
+* a file write (``fs_write``, and any tool whose name carries a file verb);
 * an unknown tool, so a new tool cannot start life unguarded;
-* a key that commits or destroys: Enter, Delete, ctrl+Enter, alt+F4;
-* typing into a password field, or typing text that presses Enter;
-* a click or invoke whose resolved target is named send, submit, delete, buy, pay and similar;
+* a key that commits or destroys: Enter, Delete, ctrl+Enter, alt+F4, cmd+q, ctrl+q, ctrl+shift+w,
+  shift+Delete, Backspace; any other key waits until the real active window is on record;
+* typing into a password field, or text that presses Enter or Tab, or typing into a terminal; any
+  other typing waits until the real active window is on record;
+* a click whose resolved target is named send, submit, delete, buy, pay and similar; a browser click
+  also reads its selector for those words;
 * a click by id, mark or index whose name cannot be resolved from the last observation;
-* browser navigation that is not http(s) to the page's current site;
+* browser navigation to another site, or to anything that is not http(s);
+* ``browser_eval``, ``browser_close``, ``skill_run``, ``skill_save`` and ``memory_note`` always;
+* ``ask_subagent`` only when the helper's own calls go through the same gate
+  (``context['subagent_gated']``, which the registry sets by checking the helper's allow-list);
 * a coordinate click with no known element behind it.
 
 ``safety.approval`` decides how the risk is used: ``risky`` (the default, only the risky ones wait),
@@ -31,59 +43,76 @@ RISKY_TOOLS = frozenset({
     "desktop_launch",
 })
 
-# Tools that only read. Everything not here and not matched below is an unknown tool, which is risky:
-# a new tool cannot start life unguarded.
+# Tools that only read or move the pointer. Everything not here and not matched below is an unknown
+# tool, which is risky: a new tool cannot start life unguarded. Names are the real registry's schemas.
 SAFE_TOOLS = frozenset({
     "desktop_screenshot", "desktop_screenshot_marked", "desktop_list_windows",
-    "desktop_get_active_window", "desktop_find_element", "desktop_get_window_text",
-    "desktop_find_text", "desktop_get_window_tree", "desktop_describe_screen",
-    "desktop_get_monitors", "desktop_get_mouse_position", "desktop_get_cursor_pos",
-    "desktop_observe", "desktop_wait_for", "desktop_get_active_app",
-    "fs_read", "fs_list", "fs_stat",
-    "browser_snapshot", "browser_screenshot", "browser_get_url",
-    "plan_get", "plan_update_step", "checkpoint",
-    "skill_list", "get_artifact", "list_artifacts",
+    "desktop_get_active_window", "desktop_find_element", "desktop_find_text",
+    "desktop_get_window_tree", "desktop_get_window_text", "desktop_describe_screen",
+    "desktop_get_cursor_pos", "desktop_mouse_move", "desktop_wait_for",
+    "desktop_activate_window",
+    "fs_read", "fs_list",
+    "browser_get_text", "browser_screenshot", "browser_back", "browser_forward",
+    "browser_reload",
+    "plan_get", "plan_update_step", "checkpoint", "budget_status",
+    "skill_list", "list_artifacts", "get_artifact", "memory_get",
 })
 
-# Tools that change state. Anything in neither list is unknown, so risky.
-KNOWN_STATE_TOOLS = frozenset({
+# Tools that change state but are judged by their arguments below, not always risky.
+JUDGED_TOOLS = frozenset({
     "desktop_click", "desktop_click_text", "desktop_click_mark", "desktop_click_element",
-    "desktop_double_click", "desktop_right_click", "desktop_invoke",
-    "desktop_type", "desktop_type_text", "desktop_set_value", "desktop_hotkey",
-    "desktop_key", "desktop_press", "desktop_send_keys", "desktop_scroll",
-    "desktop_drag", "desktop_drop", "desktop_activate_window", "desktop_close_window",
-    "desktop_set_clipboard", "element_click", "element_invoke", "element_set_value",
-    "fs_write", "fs_delete", "fs_mkdir", "fs_move", "fs_copy", "fs_chmod",
-    "browser_navigate", "browser_open", "browser_goto", "browser_new_tab",
-    "browser_back", "browser_forward", "browser_reload", "browser_click",
-    "browser_type", "browser_press", "browser_evaluate",
-    "skill_run", "skill_save", "ask_subagent", "memory_note",
+    "desktop_type", "desktop_hotkey", "desktop_scroll", "browser_fill",
+    "browser_navigate", "browser_click", "browser_press",
+    "ask_subagent", "fs_write",
+})
+
+# Tools that always wait, whatever their arguments. browser_close shuts the page down, so it is here
+# rather than judged: there is nothing in its (empty) arguments to judge.
+ALWAYS_TOOLS = frozenset({
+    "browser_eval", "browser_close", "skill_run", "skill_save", "memory_note",
 })
 
 # Any tool whose name carries one of these is a file change.
 _FILE_VERBS = ("write", "delete", "remove", "mkdir", "move", "rename", "copy", "chmod", "truncate")
 
-# Keys that commit, close or destroy. A chord is the set of its parts: ctrl+enter is
-# {"ctrl", "enter"}, so the parts are compared as a set and not as one string.
-_RISKY_KEYS = frozenset({"enter", "return", "delete"})
-# A single key that is a whole chord (alt+f4) is a chord, so it is caught by _RISKY_CHORDS below.
-_RISKY_CHORDS = (frozenset({"ctrl", "enter"}), frozenset({"ctrl", "return"}),
-                 frozenset({"ctrl", "w"}), frozenset({"cmd", "w"}),
-                 frozenset({"alt", "f4"}))
+# Keys that commit, close or destroy. A chord is compared as a set of its parts: ctrl+enter is
+# {"ctrl", "enter"}, so both "ctrl+enter" and ["ctrl","enter"] match.
+_RISKY_KEYS = frozenset({"enter", "return", "delete", "backspace", "escape", "esc"})
+_RISKY_CHORDS = (
+    frozenset({"ctrl", "enter"}), frozenset({"ctrl", "return"}),
+    frozenset({"ctrl", "w"}), frozenset({"cmd", "w"}), frozenset({"alt", "f4"}),
+    frozenset({"cmd", "q"}), frozenset({"ctrl", "q"}),
+    frozenset({"ctrl", "shift", "w"}), frozenset({"shift", "delete"}),
+)
 
 # Words in a target's name or role that mean a click or invoke does something irreversible.
+# Matched on word boundaries, so "Shopping list" and "Opinion" are not "send" or "pin".
 _COMMIT_WORDS = (
     "send", "submit", "delete", "remove", "buy", "pay", "order", "post", "publish",
     "install", "uninstall", "accept", "allow", "sign in", "signin", "log in", "login",
     "transfer", "format", "reset", "shut down", "shutdown", "erase", "wipe", "confirm",
 )
+_COMMIT_RE = re.compile(
+    r"\b(" + "|".join(re.escape(w) for w in _COMMIT_WORDS) + r")\b", re.I)
 
-# A password field, by its role or its name.
-_PASSWORD_HINT = re.compile(r"pass(word|wd)?|passwd|pin|secret|credential|otp|2fa", re.I)
+# A password field, by its role or its name. Words are whole words ("pin" does not match "shopping"),
+# and a *value* key only counts when the call names the field it belongs to, never from the key alone.
+_PASSWORD_HINT = re.compile(
+    r"\bpass(?:word|wd)?\b|\bpasswd\b|\bpin\b|\bsecret\b|credential|\botp\b|\b2fa\b", re.I)
+_PASSWORD_FIELD_KEYS = ("element_name", "name", "target", "control_type", "role",
+                        "description", "window_title")
 _URL = re.compile(r"https?://([^\s/]+)", re.I)
 _HTTP = re.compile(r"^https?://", re.I)
-# A terminal-looking window, for typing.
-_TERMINAL_HINT = re.compile(r"\b(term|terminal|console|shell|powershell|cmd|iterm|alacritty|kitty)\b", re.I)
+# A terminal-looking window, from the registry's context (never the model's words).
+_TERMINAL_HINT = re.compile(
+    r"\b(term(?:inal)?|console|shell|powershell|cmd|iterm|alacritty|kitty)\b", re.I)
+
+# A secret-looking run inside a longer value: a bearer token, a key=value pair, a bare long token.
+_SECRET_PART = re.compile(
+    r"(?P<bearer>[Bb]earer\s+[A-Za-z0-9._~+/=-]{12,})"
+    r"|(?P<kv>(?i:api[_-]?key|token|secret|password|passwd|authorization)\s*[:=]\s*\S+)"
+    r"|(?P<token>[A-Za-z0-9_\-]{20,})"
+)
 
 
 def _text(*values: Any) -> str:
@@ -99,25 +128,32 @@ def _mask(value: str) -> str:
 
 
 def mask_arguments(tool_name: str, arguments: dict) -> dict:
-    """*arguments* with secret-looking values masked, for the approval step and the log.
+    """*arguments* with secret-looking parts hidden, for the approval step and the log.
 
-    A password field's value is masked whatever it is (the field's name says what it holds), as is a
-    value that is itself a long single token. Nested dicts and lists are walked.
+    A password field's value is hidden whatever it is (the field's name says what it holds), a long
+    single token is hidden, and a secret *inside* a longer value is hidden while the rest stays
+    readable (``curl -H 'Bearer ***' https://…``).
     """
     arguments = arguments or {}
+    password_field = _password_field(arguments)
     masked: dict = {}
     for key, value in arguments.items():
-        masked[key] = _mask_value(str(key), value, _password_field(arguments))
+        if password_field and str(key).lower() in ("text", "value", "typed_text", "content"):
+            masked[key] = "***"
+        else:
+            masked[key] = _mask_value(str(key), value, password_field)
     return masked
 
 
 def _password_field(arguments: dict) -> bool:
-    """Whether the call names a password field: the field's own key, or a sibling that names it."""
-    for key in ("element_name", "name", "target", "control_type", "id"):
+    """Whether the call names a password field.
+
+    Only the keys that name a field count. The second loop that used to read the constant names
+    ``text``/``value``/... could never match anything and is gone: a typing call whose *field* is a
+    password box is caught by ``mask_arguments`` reading the same keys.
+    """
+    for key in _PASSWORD_FIELD_KEYS:
         if _PASSWORD_HINT.search(str(arguments.get(key) or "")):
-            return True
-    for key in ("text", "value", "typed_text", "content", "fields"):
-        if _PASSWORD_HINT.search(str(key)):
             return True
     return False
 
@@ -133,9 +169,14 @@ def _mask_value(key: str, value: Any, password_field: bool = False) -> Any:
         return "***"
     if _PASSWORD_HINT.search(key):
         return "***"
-    if re.fullmatch(r"[A-Za-z0-9_\-]{20,}", text):
-        return _mask(text)
-    return value
+    return _mask_parts(text)
+
+
+def _mask_parts(text: str) -> str:
+    """Mask the secret-looking runs inside *text* and leave the rest readable."""
+    if len(text) <= 8 and not _SECRET_PART.search(text):
+        return text
+    return _SECRET_PART.sub(lambda m: "***", text)
 
 
 def _keyset(keys: Any) -> set[str]:
@@ -150,28 +191,58 @@ def _keyset(keys: Any) -> set[str]:
     return {part.strip().lower() for part in parts if part.strip()}
 
 
-def _resolved_target(arguments: dict) -> str:
-    """The target's name from the last observation, when the call carries one.
+def _target_name(arguments: dict, context: dict) -> str:
+    """The target's name from the registry's observation, not from the model's words.
 
-    A click by ``mark_id``, ``element_id`` or index has no words in it, so without the resolved name
-    there is nothing to judge: the caller passes the observation through ``observation``.
+    ``context["observation"]`` is the last observation the registry took; the element under the point,
+    the mark, or the id is looked up in it. A browser target is looked up in the page the registry just
+    read, keyed by selector or label. The model's ``name``/``text``/``description`` are read only to
+    *raise* the risk, never to resolve a target, so a lie cannot make a click safe.
     """
-    for key in ("element_name", "name", "text", "role", "description"):
+    ctx = context or {}
+    observation = ctx.get("observation") or {}
+    wanted = arguments.get("mark_id") or arguments.get("element_id") or arguments.get("index")
+    if wanted is not None:
+        for candidate in (observation.get("marks") or observation.get("elements") or []):
+            if str(candidate.get("id")) == str(wanted) \
+                    or str(candidate.get("mark_id")) == str(wanted) \
+                    or str(candidate.get("element_id")) == str(wanted):
+                return _text(candidate.get("name"), candidate.get("role"),
+ candidate.get("description"))
+        # the registry resolved this element itself (desktop_click_element looks it up by name)
+        resolved = ctx.get("element")
+        if resolved:
+            return _text(resolved.get("name"), resolved.get("role"), resolved.get("description"))
+    # A browser target can only be resolved from the page the registry really read. The model's own
+    # selector or label is never enough: "Pay now" must be found on the page, not assumed.
+    for key in ("selector", "text", "xpath", "element_name"):
         value = arguments.get(key)
-        if value:
-            return _text(value)
-    observation = arguments.get("observation")
-    if isinstance(observation, dict):
-        wanted = arguments.get("mark_id") or arguments.get("element_id") or arguments.get("index")
-        for element in (observation.get("elements") or observation.get("marks") or []):
-            if str(element.get("mark_id")) == str(wanted) or str(element.get("element_id")) == str(wanted):
-                return _text(element.get("name"), element.get("role"))
+        if value and isinstance(value, str):
+            for candidate in (observation.get("page_elements") or []):
+                haystack = _text(candidate.get("name"), candidate.get("text"), candidate.get("selector"),
+                                candidate.get("id"), candidate.get("role"))
+                if value.strip().lower() in haystack.lower():
+                    return haystack
+            return ""
+    if isinstance(ctx.get("element"), dict) and not wanted:
+        resolved = ctx["element"]
+        return _text(resolved.get("name"), resolved.get("role"), resolved.get("description"))
+    # a click by coordinates: the element the registry found under the point
+    point = (arguments.get("x"), arguments.get("y"))
+    under = ctx.get("element_at_point")
+    if under is not None and point[0] is not None and point[1] is not None:
+        return _text(under.get("name"), under.get("role"))
     return ""
 
 
-def risk_of(tool_name: str, arguments: dict) -> tuple[bool, str]:
-    """``(risky, reason)`` for one call. Pure: no config, no screen text, no state."""
+def risk_of(tool_name: str, arguments: dict, context: dict | None = None) -> tuple[bool, str]:
+    """``(risky, reason)`` for one call. Pure: no config, no screen text, no state.
+
+    *context* is the registry's own view (observation, active window, browser address). With none,
+    a call that needs a context to be judged waits.
+    """
     args = arguments or {}
+    ctx = context or {}
     name = (tool_name or "").strip()
 
     if not name:
@@ -183,63 +254,103 @@ def risk_of(tool_name: str, arguments: dict) -> tuple[bool, str]:
     if any(verb in name for verb in _FILE_VERBS):
         return True, f"{name} changes the filesystem"
 
+    if name in ALWAYS_TOOLS:
+        return True, f"{name} acts without anything to judge"
+
     # ── Keys ──────────────────────────────────────────────────────────────
-    if name in ("desktop_hotkey", "desktop_key", "desktop_press", "desktop_send_keys"):
-        keys = _keyset(args.get("keys", args.get("key", args.get("hotkeys"))))
-        if keys & _RISKY_KEYS:
-            return True, f"the {sorted(keys & _RISKY_KEYS)[0]} key commits or closes"
+    # M4: a real key rule needs a single key or a chord of two or three parts. The old rule read
+    # "ctrl+a" as the set {ctrl, a} and let it run: it dropped the modifier and matched on "a".
+    if name in ("desktop_hotkey", "browser_press"):
+        raw = args.get("keys", args.get("key", args.get("hotkeys")))
+        keys = _keyset(raw)
+        if not keys:
+            return True, "no key was given"
+        if len(keys) > 4:
+            return True, "an implausible number of keys"
+        hit = keys & _RISKY_KEYS
+        if hit:
+            return True, f"the {sorted(hit)[0]} key commits or closes"
         for chord in _RISKY_CHORDS:
             if chord <= keys:
-                return True, "a chord commits or closes"
+                return True, "a chord quits or closes"
+        # Any other key or chord still goes to whatever has focus. It is judged as strictly as a
+        # click: with no real active window on record it waits, and with one it runs.
+        if not ctx.get("active_window"):
+            return True, "the real active window is unknown"
         return False, ""
 
     # ── Typing ─────────────────────────────────────────────────────────────
-    if name in ("desktop_type", "desktop_type_text", "desktop_set_value", "element_set_value"):
-        target = _text(args.get("element_name"), args.get("name"), args.get("control_type"),
-                       args.get("target"), args.get("element_id"))
-        if _PASSWORD_HINT.search(target):
+    # A typing call goes to whatever has focus. With no real active window on record there is nothing
+    # safe to judge it against, so it waits; a plain letter key the model asks for is no different.
+    if name in ("desktop_type", "browser_fill"):
+        target = _text(_target_name(args, ctx))
+        element = ctx.get("element")
+        if isinstance(element, dict):
+            target = _text(target, element.get("name"), element.get("role"))
+        if _password_field(args) or _PASSWORD_HINT.search(target):
             return True, "typing into a password field"
         typed = str(args.get("text", args.get("value", "")))
         if re.search(r"[\r\n\t]", typed):
             return True, "the text presses Enter or Tab"
-        window = _text(args.get("window_title"), args.get("active_window"))
+        window = _text(ctx.get("active_window"))
         if _TERMINAL_HINT.search(window):
             return True, "typing into a terminal"
+        if not window:
+            return True, "the real active window is unknown"
         return False, ""
 
-    # ── Clicks and invokes ─────────────────────────────────────────────────
+    # ── Clicks ─────────────────────────────────────────────────────────────
     if name in ("desktop_click", "desktop_click_text", "desktop_click_mark",
-                "desktop_click_element", "desktop_invoke", "element_click", "element_invoke",
-                "desktop_double_click", "desktop_right_click"):
-        target = _resolved_target(args)
-        for word in _COMMIT_WORDS:
-            if word in target:
-                return True, f"the target is named {word!r}"
-        # a click by id, mark or index whose name could not be resolved: nothing to judge
+                "desktop_click_element", "browser_click"):
+        target = _target_name(args, ctx)
+        if _COMMIT_RE.search(target):
+            return True, "the target is named a committing word"
         addressed = any(args.get(k) for k in ("mark_id", "element_id", "index"))
         if addressed and not target:
             return True, "the target's name could not be resolved from the observation"
-        # a coordinate click with no known element behind it
         if name == "desktop_click" and not target and not addressed:
             return True, "a coordinate click with no known element"
+        # A browser click carries its selector. The committing-word rule reads the real target when
+        # the page was read and the selector otherwise; it runs only once the registry has the page's
+        # real address on record.
+        if name == "browser_click":
+            if not ctx.get("browser_url"):
+                return True, "the browser's real address is unknown"
+            if _COMMIT_RE.search(target) or _COMMIT_RE.search(_text(args.get("selector"))):
+                return True, "the target is named a committing word"
+            return False, ""
+        # a lie in the model's own name can only raise the risk
+        claimed = _text(args.get("name"), args.get("text"), args.get("description"),
+                        args.get("element_name"))
+        if not _COMMIT_RE.search(target) and _COMMIT_RE.search(claimed):
+            return True, "the model's own description says the target commits"
+        if not target:
+            return True, "the click's target is unknown"
         return False, ""
 
     # ── Browser navigation ─────────────────────────────────────────────────
-    if name in ("browser_navigate", "browser_open", "browser_goto", "browser_new_tab"):
+    if name in ("browser_navigate",):
         url = str(args.get("url") or args.get("href") or "")
         if not _HTTP.match(url):
             return True, f"{url or 'no url'} is not http(s)"
-        current = args.get("current_url")
+        current = ctx.get("browser_url") or args.get("current_url")
         match = _URL.search(url)
         if current:
             here = _URL.search(str(current))
             if here and match and match.group(1).lower() != here.group(1).lower():
                 return True, "browser navigation to another site"
+        else:
+            # no real address to compare with: the model's claim is not one
+            return True, "the browser's real address is unknown"
+        return False, ""
+
+    # ── Subagent ───────────────────────────────────────────────────────────
+    if name == "ask_subagent":
+        if not ctx.get("subagent_gated"):
+            return True, "the subagent's own calls do not go through the same gate"
         return False, ""
 
     # ── Anything else ──────────────────────────────────────────────────────
-    if name in SAFE_TOOLS:
-        return False, ""
-    if name in KNOWN_STATE_TOOLS:
+    if name in SAFE_TOOLS or name in JUDGED_TOOLS:
         return False, ""
     return True, f"{name} is not a known tool"

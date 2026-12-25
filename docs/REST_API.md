@@ -153,11 +153,16 @@ another origin and a caller that cannot read the file; it does not stop the user
 
 ## Approvals
 
-A risky tool call waits for a person instead of running. `risk.py` classifies the call from the call
-alone, never from screen text the model quotes back: `shell_run` and `desktop_launch` always; a file
-write or delete; an unknown tool; a committing key (Enter, Delete, ctrl+Enter, alt+F4); typing into a
-password field; a click or invoke whose target is named send, submit, delete, buy, pay and similar; a
-coordinate click with no known element; browser navigation to another site.
+A risky tool call waits for a person instead of running. `risk.py` classifies the call from its own
+context, never from screen text the model quotes back: `shell_run` and `desktop_launch` always; a file
+write; an unknown tool; a committing key (Enter, Delete, ctrl+Enter, alt+F4, cmd+q, ctrl+q,
+ctrl+shift+w, shift+Delete, Backspace); typing into a password field or a terminal; a click whose real
+target is named send, submit, delete, buy, pay and similar, including a browser selector like
+`#delete-account`; a coordinate click with no known element; browser navigation to another site.
+
+The context is the registry's own view: the marks a marked screenshot drew, the element it resolved
+for a click, the real active window, and the browser's real address. A typing or key call with none
+of those on record waits rather than acting blind.
 
 `safety.approval` is `risky` (default), `each` (every call waits) or `off`. A request can only make it
 stricter.

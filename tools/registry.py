@@ -27,13 +27,15 @@ them via capabilities()["find_element"] / capabilities()["get_window_tree"] /
 capabilities()["screen_observer"].
 """
 
+import asyncio
+import inspect
 import json
 import logging
 import re
 import secrets
 import time
 import traceback
-from typing import Callable
+from typing import Any, Callable
 
 import platform_detect
 import risk
@@ -73,8 +75,16 @@ class ToolRegistry(
         # Approval: a risky call waits here until a person answers. Keyed by approval id.
         self._pending: dict[str, dict] = {}
         self._denied: dict[str, str] = {}
+        # The registry's own view of the world, for the risk table (never the model's words).
+        self._last_observation: dict | None = None
+        self._active_window: str | None = None
+        self._real_browser_url: str | None = None
+        self._subagent_gated: bool = False
         # The result of each approved call, so the loop can read it back after the wait.
         self._approved_results: dict[str, str] = {}
+        # An approved call that has been answered and is still running, keyed by approval id.
+        self._running: dict[str, Any] = {}
+        self._running_tool: dict[str, str] = {}
         self._tools_cfg = cfg.get("tools", {})
         self._agent_cfg = cfg.get("agent", {})
         self._safety_cfg = cfg.get("safety", {})
@@ -314,14 +324,212 @@ class ToolRegistry(
         mode = str((self._safety_cfg or {}).get("approval", "risky") or "risky").lower()
         return mode if mode in ("risky", "each", "off") else "risky"
 
-    def _needs_approval(self, tool_name: str, arguments: dict) -> tuple[bool, str]:
+    def _needs_approval(self, tool_name: str, arguments: dict,
+                        context: dict | None = None) -> tuple[bool, str]:
         """Whether this call waits, and why. ``approval=off`` never waits."""
         mode = self.approvals_cfg(arguments)
         if mode == "off":
             return False, ""
         if mode == "each":
             return True, "safety.approval is each: every call waits"
-        return risk.risk_of(tool_name, arguments)
+        return risk.risk_of(tool_name, arguments, context)
+
+    def risk_context(self) -> dict:
+        """What the risk table may read about the world, from this registry's own state.
+
+        The model's own argument words are deliberately absent: a model that names its click "logo"
+        cannot make it safe. This is the last observation's element under the point or mark, the real
+        active window, and the browser's real address.
+        """
+        context: dict = {}
+        observation = self._last_observation
+        if observation:
+            context["observation"] = observation
+            context["element"] = observation.get("element")
+        active = self._active_window
+        if active:
+            context["active_window"] = active
+        address = self._real_browser_url or self._browser_url()
+        if address:
+            context["browser_url"] = address
+        if self._subagent_gated:
+            context["subagent_gated"] = True
+        return context
+
+    def _browser_url(self) -> str | None:
+        """The browser backend's current address, if a backend is attached."""
+        backend = getattr(self, "_browser_backend", None)
+        if backend is None:
+            return None
+        getter = getattr(backend, "current_url", None)
+        if getter is None:
+            return None
+        try:
+            value = getter() if not inspect.iscoroutinefunction(getter) else None
+        except Exception:
+            return None
+        return value
+
+    def remember_observation(self, observation: dict) -> None:
+        """Record the last observation, so the next risky call can be judged against it."""
+        self._last_observation = observation
+
+    def remember_active_window(self, title: str) -> None:
+        """Record the real active window's title, for the terminal rule."""
+        self._active_window = title
+
+    # Tools whose result carries the world the risk table may read. Keys are the registry's own.
+    _OBSERVATION_KEYS = frozenset({
+        "desktop_screenshot_marked", "desktop_find_element", "desktop_get_window_tree",
+        "desktop_click_text", "desktop_click_mark", "desktop_click_element",
+        "browser_get_text", "browser_navigate", "desktop_list_windows",
+        "desktop_get_active_window", "desktop_wait_for",
+    })
+
+    def _remember_real_observation(self, tool_name: str, arguments: dict, result: Any) -> None:
+        """Record what a call really saw, for the next risk judgement (H4).
+
+        The risk table must never trust the model's words, so the registry keeps the one element a
+        caller actually acted on (the resolved mark, the text that was clicked, the element behind a
+        coordinate) plus the real active window. Best-effort: a result with none of these changes
+        nothing, and a caller that never runs an observing tool leaves the context empty, which makes
+        a context-dependent call wait.
+        """
+        if not isinstance(result, dict) or result.get("error"):
+            return
+        window = self._window_from_result(result)
+        if window:
+            self._active_window = window
+        if tool_name == "desktop_find_element" and result.get("window_title"):
+            self._active_window = str(result["window_title"])
+        if tool_name == "desktop_click_text" and isinstance(result.get("resolved_to"), dict):
+            # click_text reports the window it found the text in, which is the real focus
+            self._active_window = str(result["resolved_to"].get("window_title") or "") or self._active_window
+        if tool_name == "desktop_list_windows":
+            wins = result.get("windows") or []
+            focused = next(
+                (w for w in wins if isinstance(w, dict) and (w.get("focused") or w.get("active"))),
+                None,
+            )
+            self._active_window = str((focused or {}).get("title") or "") or self._active_window
+        if tool_name not in self._OBSERVATION_KEYS:
+            return
+        element: dict | None = None
+        if tool_name == "desktop_find_element":
+            # find_element returns the element itself (name/control_type/rect from OSO or the native API)
+            element = {k: result[k] for k in ("name", "role", "control_type", "text", "element_id",
+                                             "mark_id", "id") if result.get(k) is not None}
+        elif tool_name == "desktop_get_window_tree":
+            tree = result.get("tree") or result.get("structure") or {}
+            self._remember_tree(tree)
+            return
+        elif tool_name in ("desktop_click_text", "desktop_click_mark", "desktop_click_element"):
+            resolved = result.get("resolved_to")
+            if isinstance(resolved, dict):
+                element = {k: v for k, v in resolved.items()
+                           if k in ("name", "role", "control_type", "description", "element_id")}
+            elif result.get("name"):
+                element = {"name": result.get("name"), "role": result.get("role", ""),
+                           "description": result.get("text", "")}
+        elif tool_name == "browser_get_text":
+            body = str(result.get("text") or "")
+            self._last_observation = {
+                "page_elements": [{"text": body[:2000], "selector": "", "role": ""}]
+            }
+            return
+        elif tool_name == "desktop_screenshot_marked":
+            # the numbered boxes the model will click by id are the real observation of the screen
+            marks = result.get("marks") or []
+            if marks:
+                self._last_observation = {"marks": [
+                    {k: m.get(k) for k in ("id", "name", "role", "kind")} for m in marks
+                ]}
+            return
+        if element is None and arguments.get("x") is not None and arguments.get("y") is not None:
+            self._element_at_point(int(arguments["x"]), int(arguments["y"]))
+            return
+        self._last_observation = {"element": element} if element else None
+
+    def _remember_tree(self, tree: dict) -> None:
+        """Flatten an accessibility tree into the elements the risk table may match a click against."""
+        elements: list[dict] = []
+
+        def walk(node: Any, depth: int = 0) -> None:
+            if not isinstance(node, dict) or depth > 12:
+                return
+            name = node.get("name") or node.get("label") or ""
+            role = node.get("role") or node.get("type") or node.get("control_type") or ""
+            if name or role:
+                elements.append({"name": name, "role": role,
+                                 "element_id": node.get("element_id") or node.get("id")})
+            for child in (node.get("children") or []):
+                walk(child, depth + 1)
+
+        walk(tree)
+        if elements:
+            self._last_observation = {"elements": elements}
+
+    def _window_from_result(self, result: dict) -> str:
+        """The real active window's title from a tool result, when it carries one."""
+        if result.get("window_title"):
+            return str(result["window_title"])
+        if result.get("found") and isinstance(result.get("window"), dict):
+            return str(result["window"].get("title") or "")
+        return ""
+
+    def _remember_browser_url(self, tool_name: str, result: Any) -> None:
+        """Record the browser's real address (``browser_url`` in the context), from its own results.
+
+        ``_browser_url`` asks the backend for ``current_url``; Playwright exposes ``page.url`` instead,
+        so the address is taken here from the only place that really knows it.
+        """
+        url = result.get("url") if isinstance(result, dict) else None
+        self._real_browser_url = str(url) if url else getattr(self, "_real_browser_url", None)
+
+    def _element_at_point(self, x: int, y: int) -> None:
+        """The element under a coordinate, from the last marks or tree the backend holds.
+
+        Shared with the backend so a click by coordinates is judged on what is really there rather
+        than on what the model named. Failures leave the point unresolved, which makes the click wait.
+        """
+        backend = getattr(self, "_backend", None)
+        if backend is None:
+            return
+        marks = getattr(backend, "_last_marks", None) or []
+        for mark in marks:
+            try:
+                inside = (int(mark.get("x", 0)) <= x < int(mark.get("x", 0)) + int(mark.get("width", 0))
+                          and int(mark.get("y", 0)) <= y < int(mark.get("y", 0)) + int(mark.get("height", 0)))
+            except (TypeError, ValueError):
+                continue
+            if inside:
+                self._last_observation = {
+                    "element_at_point": {
+                        "name": mark.get("name", ""), "role": mark.get("role", ""),
+                        "mark_id": mark.get("id", mark.get("mark_id")),
+                    }
+                }
+                return
+        self._last_observation = {"element_at_point": None}
+
+    # The tools a subagent may hold. Every one is in risk.SAFE_TOOLS, so the gate lets its own calls
+    # through; anything else a subagent asks for waits, and nobody is there to answer.
+    SUBAGENT_SAFE_TOOLS = frozenset({"fs_read", "fs_list", "browser_get_text"})
+
+    def set_subagent_gated(self, gated: bool) -> None:
+        """Whether the subagent's own tool calls go through this gate."""
+        self._subagent_gated = bool(gated)
+
+    def subagent_is_gated(self, allowed_tools) -> bool:
+        """True only when every tool a subagent will hold is read-only under this gate.
+
+        ``allowed_tools`` comes from ``Subagent``. It is checked against the registry's own risk table,
+        not trusted: an allow-list that names a click or a write means the helper's calls do not go
+        through the same gate, so ``ask_subagent`` waits.
+        """
+        if allowed_tools is None:
+            return False
+        return all(str(t) in self.SUBAGENT_SAFE_TOOLS for t in allowed_tools)
 
     def approvals_cfg(self, arguments: dict) -> str:
         """The mode for this call: a request field can only make it stricter."""
@@ -333,13 +541,13 @@ class ToolRegistry(
             return requested if order[requested] > order[mode] else mode
         return mode
 
-    def _approval_gate(self, tool_name: str, arguments: dict) -> dict | None:
+    def _approval_gate(self, tool_name: str, arguments: dict, context: dict) -> dict | None:
         """``None`` to run now, else the pending-call dict that makes dispatch wait.
 
         The queued entry keeps the real arguments in a private field (``_real_args``) that
         ``pending_approvals`` and the log never carry: the person and the model see the masked ones.
         """
-        risky, reason = self._needs_approval(tool_name, arguments)
+        risky, reason = self._needs_approval(tool_name, arguments, context)
         if not risky:
             return None
         approval_id = secrets.token_urlsafe(16)
@@ -388,8 +596,14 @@ class ToolRegistry(
         if not isinstance(approved, bool):
             return {"error": {"code": "bad_request",
                               "message": "approved must be a boolean"}}
+        # The entry moves to ``running`` rather than being dropped: the caller waits for the
+        # finished result, so a slow approved tool is not read as "not waiting, not denied".
         entry = self._pending.pop(approval_id, None)
         if entry is None:
+            running = self._running.get(approval_id)
+            if running is not None and not running.done():
+                return {"ok": True, "tool_name": self._running_tool.get(approval_id, ""),
+                        "result": await running}
             return {"error": {"code": "already_resolved",
                               "message": f"no waiting approval {approval_id}"}}
         if time.time() > entry["expires_at"]:
@@ -401,12 +615,37 @@ class ToolRegistry(
             return {"ok": False, "denied": True, "tool_name": entry["tool_name"],
                     "reason": "denied"}
         # The approved call goes through the normal dispatch body, so dry-run, action scope and the
-        # tool's own checks are applied again rather than skipped.
-        result = await self.dispatch(
-            entry["tool_name"], entry["_real_args"], _approved=approval_id)
-        if isinstance(result, str):
-            self._approved_results[approval_id] = result
+        # tool's own checks are applied again rather than skipped. It runs as a task the caller can
+        # await, and its result is recorded for anyone who asks again.
+        loop = asyncio.get_event_loop()
+        task = loop.create_task(self._run_approved(approval_id, entry))
+        self._running[approval_id] = task
+        self._running_tool[approval_id] = entry["tool_name"]
+        result = await task
         return {"ok": True, "tool_name": entry["tool_name"], "result": result}
+
+    async def _run_approved(self, approval_id: str, entry: dict) -> str:
+        """Run one approved call and record its result. A failure is recorded, never raised."""
+        try:
+            result = await self.dispatch(
+                entry["tool_name"], entry["_real_args"], _approved=approval_id)
+            self._approved_results[approval_id] = result
+            return result
+        finally:
+            self._running.pop(approval_id, None)
+            self._running_tool.pop(approval_id, None)
+
+    def deny_all(self, reason: str = "stopped") -> int:
+        """Deny every waiting call (stop, hand-over, shutdown). Returns how many."""
+        ids = list(self._pending)
+        for approval_id in ids:
+            self._denied[approval_id] = reason
+            del self._pending[approval_id]
+        return len(ids)
+
+    def approved_result(self, approval_id: str) -> str:
+        """The result an approved call produced, for the loop that waited for it."""
+        return self._approved_results.get(approval_id, "{}")
 
     def denied_reason(self, approval_id: str) -> str | None:
         """Why an approval was denied (a timeout or a person), for the model's message."""
@@ -435,11 +674,14 @@ class ToolRegistry(
         aliases = self._ARG_ALIASES.get(tool_name, {})
         if aliases:
             arguments = {aliases.get(k, k): v for k, v in arguments.items()}
+        # ``_approval`` is a request to change the mode, not a tool argument: a call that carries it
+        # would reach fn(**arguments) as an unknown keyword.
+        arguments = {k: v for k, v in arguments.items() if k != "_approval"}
 
         # Approval: a risky call waits for a person. It is queued, and the caller (the loop, the
         # controller, the REST API) gets a plain dict saying so; nothing has run.
         if _approved is None:
-            gate = self._approval_gate(tool_name, arguments)
+            gate = self._approval_gate(tool_name, arguments, self.risk_context())
             if gate is not None:
                 return json.dumps(gate)
 
@@ -467,6 +709,8 @@ class ToolRegistry(
             result = await fn(**arguments)
             if tool_name in self._STATE_CHANGING_TOOLS and self._backend is not None:
                 self._backend.invalidate_cache()
+            self._remember_real_observation(tool_name, arguments, result)
+            self._remember_browser_url(tool_name, result)
             return json.dumps(result, default=str)
         except TypeError as e:
             # Print argument types to help diagnose "not str/PathLike" errors

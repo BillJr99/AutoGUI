@@ -619,9 +619,17 @@ emits a `hand_over` event and stops, so the next session starts clean.
 ### Approvals
 
 A risky tool call waits for a person instead of running. Which calls are risky is `risk.py`: a shell
-command, a launch, a file write or delete, a committing key, typing into a password field, a click on
-something named send or delete, a coordinate click, browser navigation to another site, and any tool
-not on the known list. The classification reads the call, not screen text the model quotes back.
+command, a launch, a file write, a committing key (Enter, Delete, ctrl+Enter, alt+F4, cmd+q, ctrl+q,
+ctrl+shift+w, shift+Delete, Backspace), typing into a password field or a terminal, a click whose real
+target is named send or delete, a coordinate click with no element behind it, browser navigation to
+another site, and any tool not on the known list.
+
+The classification reads the **context the registry built from its own observations**, never the words
+the model put in its arguments. A model that writes `{"x": 5, "y": 5, "name": "logo"}` cannot make a
+click harmless by naming it, and a selector such as `#delete-account` still waits even though the model
+chose it. The registry keeps the marks a marked screenshot drew, the element it resolved for a click,
+the real active window, and the browser's real address; a typing or key call with none of those on
+record waits rather than acting blind. Screen text can raise a risk, never lower one.
 
 `safety.approval` is `risky` (only the risky calls wait), `each` (every call waits) or `off`. A request
 can only make it stricter. A waiting call is reported as an `approval_request` event and by `GET

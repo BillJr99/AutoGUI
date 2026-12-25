@@ -82,8 +82,12 @@ logger = logging.getLogger(__name__)
 
 
 def _control_event(control: ControlState, kind: str):
-    """The event for a control transition, or None when there is nothing to report."""
-    if kind == "pause" and control.is_paused():
+    """The event for a control transition, or None when there is nothing to report.
+
+    ``kind`` is the loop's reason (``stopped``, ``paused``, ``handed over``); the reported step kinds
+    are the contract's ``paused``, ``resumed``, ``redirected``.
+    """
+    if kind in ("pause", "paused") and control.is_paused():
         return AgentEvent(kind="pause", content="Paused. Resume, stop, or redirect the next message.",
                            data={})
     if kind == "hand_over" and control.is_hand_over():
@@ -124,6 +128,14 @@ async def _await_approval(agent: "Agent", pending: dict, event_yield) -> tuple[s
     registry = agent._registry
     approved_result: str = "{}"
     while True:
+        # A stop or a hand-over ends the wait: nothing a person had not answered may run, and the
+        # loop must not sit here for the rest of the timeout.
+        control = agent._control
+        if control.is_stopped() or control.is_hand_over():
+            registry.deny_all("stopped" if control.is_stopped() else "handed over")
+            return (f"[Stopped. The {pending['tool_name']} call did not run.]"
+                    if control.is_stopped() else
+                    f"[Handed over. The {pending['tool_name']} call did not run.]"), approved_result
         remaining = deadline - time.time()
         if remaining <= 0:
             registry.expire_approvals(deadline + 1)
@@ -142,7 +154,8 @@ async def _await_approval(agent: "Agent", pending: dict, event_yield) -> tuple[s
                     f"[Approval {approval_id} for {pending['tool_name']} was {reason}. The call "
                     f"did not run. Choose another way, or ask the user.]"
                 ), approved_result
-            return None, _approved_result(registry, approval_id)
+            # answered and not denied: the call ran, and its result is recorded for this wait
+            return None, registry.approved_result(approval_id)
         if event_yield is not None:
             event_yield(AgentEvent(
                 kind="approval_request",
@@ -152,9 +165,67 @@ async def _await_approval(agent: "Agent", pending: dict, event_yield) -> tuple[s
         await asyncio.sleep(1.0)
 
 
-def _approved_result(registry, approval_id: str) -> str:
-    """The result of an approved call, from the registry's record of it."""
-    return getattr(registry, "_approved_results", {}).get(approval_id, "{}")
+async def _check_control(agent: "Agent") -> str | None:
+    """A control transition that ends the step, as a reason. None to continue.
+
+    H1: the control is read before every tool call as well as between steps, so a pause, stop,
+    hand-over or redirect cannot be missed because it arrived mid-step. A pause stops the loop after
+    the step it is in (the contract's rule), never mid-tool-call.
+    """
+    control = agent._control
+    if control.is_stopped():
+        if getattr(control, "on_stop", False):
+            control.on_stop = False
+            agent._registry.deny_all("stopped")
+        return "stopped"
+    if control.is_hand_over():
+        return "handed over"
+    if control.is_paused():
+        return "paused"
+    return None
+
+
+async def _run_tool(agent: "Agent", tool_name: str, args: dict, call_id: str,
+                    event_yield, local_history: list) -> tuple[str, bool]:
+    """Dispatch one tool call, handling a waiting approval.
+
+    Returns ``(result_json, continue_step)``. When a call waits, the loop reports the request once
+    and waits for the person; on approval the call's own result comes back, and the step continues
+    with it (H3), so an approved call is not dropped.
+    """
+    result_json = await agent._registry.dispatch(tool_name, args)
+    if agent._budget is not None:
+        agent._budget.record_tool()
+    pending = _pending_approval(result_json)
+    if pending is None:
+        return result_json, True
+
+    # H2: one event kind, built once, with the contract's fields.
+    event = _approval_event(pending, call_id)
+    if event_yield is not None:
+        event_yield(event)
+    outcome, approved_result = await _await_approval(agent, pending, event_yield)
+    if outcome is not None:
+        local_history.append({"role": "user", "content": outcome})
+        return "", False
+    # approved: the call ran, so the step continues with its result
+    return approved_result, True
+
+
+def _approval_event(pending: dict, call_id: str) -> AgentEvent:
+    """The one approval event shape, for both the streaming and the non-streaming path."""
+    return AgentEvent(
+        kind="approval_request",
+        content=f"{pending['tool_name']} needs approval: {pending['reason']}",
+        data={
+            "approval_id": pending["approval_id"],
+            "tool_name": pending["tool_name"],
+            "args": pending["args"],
+            "reason": pending["reason"],
+            "expires_at": pending["expires_at"],
+            "call_id": call_id,
+        },
+    )
 
 
 def _pending_approval(result_json: str) -> dict | None:
@@ -478,6 +549,13 @@ class Agent(
                     max_tool_calls=self._subagent_max_calls,
                     artifact_store=self._artifacts,
                 )
+                # H5: the gate only lets ask_subagent run when the helper's own calls are read-only.
+                # The registry checks the allow-list against its risk table, so a wider list makes
+                # the parent's call wait rather than bypassing the gate.
+                gated = getattr(self._registry, "subagent_is_gated", None)
+                if callable(gated):
+                    self._registry.set_subagent_gated(
+                        gated(getattr(self._subagent, "_allowed", None)))
             except Exception as e:
                 logger.warning("[agent] Subagent init failed: %s", e)
                 self._subagent = None
@@ -1202,6 +1280,8 @@ class Agent(
         step: PlanStep,
         event_yield,
     ) -> tuple[StepVerdict, str, int, Any]:
+        """A coroutine, not a generator: it returns a tuple and yields nothing itself. The step's
+        live events go to ``event_yield``, so the caller streams them."""
         """
         Drive a scoped per-step executor loop.
 
@@ -1223,6 +1303,13 @@ class Agent(
         # this step's screen yet).
         self._step_pictures = pictures.PictureBatch()
         self._last_picture_sha = None
+        # H1: the control state is read here, before anything else. A pause, stop, hand-over or a
+        # redirect that arrived since the last step decides what this step does.
+        redirect = _redirect_text(self._control)
+        if redirect is not None:
+            user_input = redirect
+        if self._control.is_stopped():
+            return StepVerdict.BLOCKED, "stopped", 0, None
 
         # Build artifact summary for the step prompt (one-line per artifact,
         # capped) so the executor knows what's already in the artifact store.
@@ -1333,6 +1420,12 @@ class Agent(
 
         while iterations < self._step_max_iterations:
             iterations += 1
+
+            # H1: a redirect that arrived since the last turn becomes this turn's input, so a
+            # direction change is taken even mid-step.
+            redirect = _redirect_text(self._control)
+            if redirect is not None:
+                local_history.append({"role": "user", "content": redirect})
 
             # Hard ceiling: refuse to make further chat calls when the
             # task budget is already over.  The outer loop will translate
@@ -1522,39 +1615,18 @@ class Agent(
                     args = json.loads((tc.get("function") or {}).get("arguments") or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                result_json = await self._registry.dispatch(tool_name, args)
-                if self._budget is not None:
-                    self._budget.record_tool()
-                # A risky call waits. Report it to the caller (the streaming path forwards it as an
-                # event); the loop stops here and waits for a person, so nothing else runs.
-                pending = _pending_approval(result_json)
-                if pending is not None and event_yield is not None:
-                    event_yield(AgentEvent(
-                        kind="approval_request",
-                        content=f"{pending['tool_name']} needs approval: {pending['reason']}",
-                        data={
-                            "approval_id": pending["approval_id"],
-                            "tool_name": pending["tool_name"],
-                            "args": pending["args"],
-                            "reason": pending["reason"],
-                            "expires_at": pending["expires_at"],
-                            "call_id": call_id,
-                        },
-                    ))
+                # H1: a pause, stop or hand-over that arrived mid-step ends the step before this call.
+                control_reason = await _check_control(self)
+                if control_reason is not None:
+                    if event_yield is not None:
+                        event_yield(_control_event(self._control, control_reason)
+                                    or AgentEvent(kind="done", content=control_reason,
+                                                  data={"finish_reason": control_reason}))
+                    return StepVerdict.BLOCKED, control_reason, iterations, None
+                result_json, keep_going = await _run_tool(
+                    self, tool_name, args, call_id, event_yield, local_history)
+                if not keep_going:
                     return StepVerdict.BLOCKED, "waiting for approval", iterations, None
-                if pending is not None:
-                    # Not streaming: wait for the person, then tell the model what happened. A
-                    # timeout is a denial, so the model is told rather than left waiting.
-                    outcome, approved_result = await _await_approval(self, pending, event_yield)
-                    if outcome is not None:
-                        local_history.append({
-                            "role": "user",
-                            "content": outcome,
-                        })
-                        return StepVerdict.BLOCKED, outcome, iterations, None
-                    # approved: resolve_approval ran the call itself, so its result is the step's
-                    # result for this tool
-                    result_json = approved_result
                 # Default verifier: enrich the result with a structured
                 # post-condition check so the model reads it before deciding
                 # the action succeeded.
@@ -1908,6 +1980,16 @@ class Agent(
         stream_active = self._stream_enabled
 
         while iteration < self._max_iterations:
+            # H1: a redirect that arrived since the last turn becomes this turn's input, and a stop
+            # ends the run before anything else.
+            redirect = _redirect_text(self._control)
+            if redirect is not None:
+                self._history.append({"role": "user", "content": redirect})
+            control_reason = await _check_control(self)
+            if control_reason is not None:
+                yield _control_event(self._control, control_reason) or AgentEvent(
+                    kind="done", content=control_reason, data={"finish_reason": control_reason})
+                return
             iteration += 1
             logger.info("[agent.py:run] Iteration %d / %d", iteration, self._max_iterations)
 
@@ -2156,17 +2238,25 @@ class Agent(
                             )
                         })
 
+                # H1: a pause, stop, hand-over or redirect that arrived mid-step.
+                control_reason = await _check_control(self)
+                if control_reason is not None:
+                    yield _control_event(self._control, control_reason)
+                    return
+
                 # Execute the tool (skip if blocked by coherence check).
                 if result_json is None:
-                    result_json = await self._registry.dispatch(tool_name, args)
-                    pending = _pending_approval(result_json)
-                    if pending is not None:
-                        yield AgentEvent(
-                            kind="approval_required",
-                            content=f"{pending['tool']} needs approval: {pending['reason']}",
-                            data={**pending, "call_id": call_id},
-                        )
-                        continue
+                    streamed: list = []
+                    result_json, keep_going = await _run_tool(
+                        self, tool_name, args, call_id,
+                        streamed.append, self._history)
+                    for event in streamed:
+                        yield event
+                    if not keep_going:
+                        # a denial or a timeout: the model is told, and the step ends. An approval
+                        # is not this case — _run_tool returns the approved call's result and the
+                        # loop carries on with it.
+                        return
 
                 yield AgentEvent(
                     kind="tool_result",

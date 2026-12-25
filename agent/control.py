@@ -36,6 +36,9 @@ class ControlState:
         self._esc_window = esc_window_s
         self._last_esc: float | None = None
         self._now: float | None = None  # test hook: override the clock
+        # Set on STOP: the loop denies every waiting approval, so nothing a person had not answered
+        # runs after a stop.
+        self.on_stop = False
 
     # -- clock -------------------------------------------------------------
     def _clock(self) -> float:
@@ -70,6 +73,7 @@ class ControlState:
             self._stopped = True
             self._paused = False
             self._hand_over = False
+            self.on_stop = True
             return
         if request == ControlRequest.PAUSE:
             self._paused = True
