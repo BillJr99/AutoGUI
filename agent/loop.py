@@ -442,7 +442,10 @@ class Agent(
         self._step_retry_counts: dict[str, int] = {}
         self._budget: BudgetTracker | None = None
         self._watchdog: Watchdog | None = None
-        self._last_screenshot_hash: str | None = None
+        # The sha256 of the last picture this step's model saw, for the change gate. Named apart from
+        # RecoveryMixin's ``_last_screenshot_hash``, which holds a perceptual hash of the same field's
+        # old job; two hashes of different kinds must not share one name.
+        self._last_picture_sha: str | None = None
         # One picture budget per step; a new step makes a new batch.
         self._step_pictures = pictures.PictureBatch()
 
@@ -592,6 +595,7 @@ class Agent(
             Watchdog(stall_threshold=self._watchdog_threshold)
             if self._watchdog_threshold > 0 else None
         )
+        # RecoveryMixin's perceptual hash, reset for this run.
         self._last_screenshot_hash = None
 
         available_tools = set(self._registry.list_tools())
@@ -1172,7 +1176,7 @@ class Agent(
         # A new step gets a fresh picture budget and a fresh "last picture" (the model has not seen
         # this step's screen yet).
         self._step_pictures = pictures.PictureBatch()
-        self._last_screenshot_hash = None
+        self._last_picture_sha = None
 
         # Build artifact summary for the step prompt (one-line per artifact,
         # capped) so the executor knows what's already in the artifact store.
@@ -1594,9 +1598,9 @@ class Agent(
                         # MAX_PICTURES_PER_STEP pictures, and only when the screen actually changed. A
                         # repeat of the same bytes is a note, not a second picture.
                         raw = _b64_decode(shot_b64)
-                        changed = pictures.picture_changed(self._last_screenshot_hash, raw)
+                        changed = pictures.picture_changed(self._last_picture_sha, raw)
                         if changed:
-                            self._last_screenshot_hash = pictures.picture_hash(raw)
+                            self._last_picture_sha = pictures.picture_hash(raw)
                         if not self._step_pictures.take("auto"):
                             local_history.append({
                                 "role": "user",
