@@ -590,6 +590,14 @@ a page from another origin cannot use a key it cannot have.
 **Limit:** the key is a file, so any program running as the same user can read it. It stops a browser on
 another origin and a caller that cannot read that file; it does not stop the user's own processes.
 
+### The bench
+
+`python -m bench` runs a fixed set of 14 deterministic tasks against stubs: a risky call waits, a
+safe call runs, allow-all expires, a pause stops after the step, stop is terminal, Esc hands over, a
+redirect is taken once, the picture budget stops at five, an unchanged screen is not sent, the service
+key gate answers 401, the perception bundle has one shape, and the risk table reads the call rather
+than the screen text. It prints a table and writes `bench/result.json`. CI runs it on every push.
+
 ### Pausing, redirecting and handing over
 
 The agent's control state is a small machine (`agent/control.py`) the loop reads at a checkpoint
