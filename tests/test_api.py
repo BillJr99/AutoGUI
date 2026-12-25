@@ -366,29 +366,27 @@ class TestCancelTask:
 # ---------------------------------------------------------------------------
 
 class TestApproveTask:
-    def test_approve_existing_task_returns_200(self):
-        client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "approve me"}, headers=KEY_HEADER).json()["task_id"]
-        r = client.post(f"/api/task/{task_id}/approve", headers=KEY_HEADER)
-        assert r.status_code == 200
-
-    def test_approve_ok_true(self):
-        client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "approve me"}, headers=KEY_HEADER).json()["task_id"]
-        data = client.post(f"/api/task/{task_id}/approve", headers=KEY_HEADER).json()
-        assert data["ok"] is True
+    """The approve endpoint resolves a task's waiting call, or says there is none."""
 
     def test_approve_nonexistent_task_returns_404(self):
         client = _fresh_client()
         r = client.post("/api/task/no-such-id/approve", headers=KEY_HEADER)
         assert r.status_code == 404
 
-    def test_approve_includes_stub_note(self):
-        """The stub implementation should include a 'note' field."""
+    def test_approve_with_nothing_waiting_is_not_ok(self):
         client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "approve stub"}, headers=KEY_HEADER).json()["task_id"]
+        task_id = client.post("/api/task", json={"task": "approve me"}, headers=KEY_HEADER).json()["task_id"]
         data = client.post(f"/api/task/{task_id}/approve", headers=KEY_HEADER).json()
-        assert "note" in data
+        assert data["ok"] is False
+        assert data["error"]["code"] == "NotFound"
+
+    def test_approve_an_unknown_call_id_is_not_found(self):
+        client = _fresh_client()
+        task_id = client.post("/api/task", json={"task": "approve me"}, headers=KEY_HEADER).json()["task_id"]
+        data = client.post(f"/api/task/{task_id}/approve",
+                           json={"decision": "allow_once", "call_id": "nope"}, headers=KEY_HEADER).json()
+        assert data["ok"] is False
+        assert data["error"]["code"] == "NotFound"
 
 
 # ---------------------------------------------------------------------------

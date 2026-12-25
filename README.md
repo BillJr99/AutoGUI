@@ -590,6 +590,18 @@ a page from another origin cannot use a key it cannot have.
 **Limit:** the key is a file, so any program running as the same user can read it. It stops a browser on
 another origin and a caller that cannot read that file; it does not stop the user's own processes.
 
+### Approvals
+
+A risky tool call waits for a person instead of running. Which calls are risky is `risk.py`: a shell
+command, a launch, a file write or delete, a committing key, typing into a password field, a click on
+something named send or delete, a coordinate click, browser navigation to another site, and any tool
+not on the known list. The classification reads the call, not screen text the model quotes back.
+
+`safety.approval` is `risky` (only the risky calls wait), `each` (every call waits) or `off`. A waiting
+call is reported as an `approval_required` event and by `GET /api/approvals`; `POST
+/api/approvals/{call_id}` allows it once, allows every risky call for 600 s (`allow_all`, only offered
+when `safety.approval_allow_all` is true), or denies it.
+
 ### Security and network bind address
 
 > **The REST API takes the GUI service key (X-Service-Key) on every route

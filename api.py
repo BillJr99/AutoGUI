@@ -827,17 +827,81 @@ async def cancel_task(task_id: str):
     return {"ok": True, "note": "Task was not running"}
 
 
-@app.post("/api/task/{task_id}/approve")
-async def approve_task(task_id: str):
-    """
-    Approve a paused task (stub — human-in-the-loop not yet implemented).
+@app.get("/api/approvals")
+async def list_approvals():
+    """The tool calls waiting for a person, oldest first. Args are masked."""
+    return {"ok": True, "approvals": _registries_pending()}
 
-    This endpoint is reserved for future use: when confirm_countdown events
-    are extended to actually pause the agent and wait for external approval,
-    calling this will resume execution.  For now it always returns ok.
+
+@app.post("/api/approvals/{call_id}")
+async def resolve_approval(call_id: str, body: dict):
+    """``allow_once``, ``allow_all`` or ``deny`` for one waiting call.
+
+    Allow runs the call itself and returns its result, so the caller never
+    re-dispatches it.
     """
-    _task_or_404(task_id)  # validate task exists
-    return {"ok": True, "note": "approve is a stub — human-in-the-loop not yet implemented"}
+    decision = str((body or {}).get("decision") or "").strip().lower()
+    if decision not in ("allow_once", "allow_all", "deny"):
+        return {"ok": False, "error": {"code": "BadRequest",
+                                        "message": "decision must be allow_once, allow_all or deny"}}
+    for registry in _all_registries():
+        if any(p["call_id"] == call_id for p in registry.pending_approvals()):
+            result = await registry.resolve_approval(call_id, decision)
+            return {"ok": True, **result}
+    return {"ok": False, "error": {"code": "NotFound", "message": f"no pending call {call_id}"}}
+
+
+def _all_registries() -> list:
+    """Every registry this server has made, so a waiting call is found on any of them."""
+    seen = []
+    for task in TASKS.values():
+        agent = task.get("agent")
+        registry = getattr(agent, "_registry", None) if agent is not None else None
+        if registry is not None and registry not in seen:
+            seen.append(registry)
+    return seen
+
+
+def _registries_pending() -> list[dict]:
+    pending: list[dict] = []
+    for registry in _all_registries():
+        for entry in registry.pending_approvals():
+            pending.append({**entry, "task_id": _registry_task_id(registry)})
+    return sorted(pending, key=lambda e: e["queued_at"])
+
+
+def _registry_task_id(registry) -> str:
+    for task_id, task in TASKS.items():
+        agent = task.get("agent")
+        if agent is not None and getattr(agent, "_registry", None) is registry:
+            return task_id
+    return ""
+
+
+@app.post("/api/task/{task_id}/approve")
+async def approve_task(task_id: str, body: dict | None = None):
+    """
+    Approve a task's waiting call, or the oldest one for that task.
+
+    ``{"decision": "allow_once"|"allow_all"|"deny"}`` resolves ``call_id``;
+    with no call_id, the task's oldest waiting call is taken. This is the
+    per-task spelling of POST /api/approvals/{call_id}.
+    """
+    task = _task_or_404(task_id)
+    decision = str((body or {}).get("decision") or "allow_once").strip().lower()
+    call_id = (body or {}).get("call_id") or ""
+    registry = getattr(task.get("agent"), "_registry", None)
+    if registry is None:
+        return {"ok": False, "error": {"code": "NotFound", "message": "task has no registry"}}
+    if not call_id:
+        pending = registry.pending_approvals()
+        if not pending:
+            return {"ok": False, "error": {"code": "NotFound", "message": "nothing is waiting"}}
+        call_id = pending[0]["call_id"]
+    if not any(p["call_id"] == call_id for p in registry.pending_approvals()):
+        return {"ok": False, "error": {"code": "NotFound", "message": f"no pending call {call_id}"}}
+    result = await registry.resolve_approval(call_id, decision)
+    return {"ok": True, **result}
 
 
 # ---------------------------------------------------------------------------

@@ -78,6 +78,18 @@ from .recovery import RecoveryMixin
 logger = logging.getLogger(__name__)
 
 
+def _pending_approval(result_json: str) -> dict | None:
+    """The pending-approval block of a dispatch result, if it is one."""
+    try:
+        body = json.loads(result_json)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and error.get("code") == "ApprovalRequired":
+        return error
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Agent
 # ---------------------------------------------------------------------------
@@ -754,7 +766,7 @@ class Agent(
                 # queue concurrently so text_delta events reach the caller
                 # while the step is still executing.
                 step_queue: asyncio.Queue = asyncio.Queue()
-                step_task = asyncio.create_task(self._run_step(
+                step_task = asyncio.create_task(self._run_step_async(
                     user_input=user_input,
                     step=step,
                     event_yield=step_queue.put_nowait,
@@ -774,7 +786,7 @@ class Agent(
                     yield step_queue.get_nowait()
                 verdict, reason, used_iters, failure = step_task.result()
             else:
-                verdict, reason, used_iters, failure = await self._run_step(
+                verdict, reason, used_iters, failure = await self._run_step_async(
                     user_input=user_input,
                     step=step,
                     event_yield=None,  # no live event forwarding when not streaming
@@ -1094,7 +1106,7 @@ class Agent(
             return None
         return parse_plan(revised_text)
 
-    async def _run_step(
+    async def _run_step_async(
         self,
         *,
         user_input: str,
@@ -1420,7 +1432,18 @@ class Agent(
                 result_json = await self._registry.dispatch(tool_name, args)
                 if self._budget is not None:
                     self._budget.record_tool()
-
+                # A risky call waits. Report it to the caller (the streaming path forwards it as an
+                # event); the loop stops here and waits for a person, so nothing else runs.
+                pending = _pending_approval(result_json)
+                if pending is not None and event_yield is not None:
+                    event_yield(AgentEvent(
+                        kind="approval_required",
+                        content=f"{pending['tool']} needs approval: {pending['reason']}",
+                        data={**pending, "call_id": call_id},
+                    ))
+                    return StepVerdict.BLOCKED, "waiting for approval", iterations, None
+                # A risky call waits: report it as its own event, and leave the loop's
+                # history to the person's decision.
                 # Default verifier: enrich the result with a structured
                 # post-condition check so the model reads it before deciding
                 # the action succeeded.
@@ -1999,6 +2022,14 @@ class Agent(
                 # Execute the tool (skip if blocked by coherence check).
                 if result_json is None:
                     result_json = await self._registry.dispatch(tool_name, args)
+                    pending = _pending_approval(result_json)
+                    if pending is not None:
+                        yield AgentEvent(
+                            kind="approval_required",
+                            content=f"{pending['tool']} needs approval: {pending['reason']}",
+                            data={**pending, "call_id": call_id},
+                        )
+                        continue
 
                 yield AgentEvent(
                     kind="tool_result",

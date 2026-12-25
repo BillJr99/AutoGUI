@@ -133,6 +133,48 @@ Once the server is running, open:
 
 All responses include `"ok": true` on success or `"ok": false` with an `error` object on failure.
 
+## Authentication
+
+Every route except `GET /api/healthz` requires the GUI service key in the `X-Service-Key` header,
+compared as bytes with `hmac.compare_digest`. A missing or wrong key is `401` with
+`{"ok":false,"error":{"code":"Unauthorized"}}`. `/api/healthz` answers without a key, but only with
+`{"ok":true,"auth":"required"}`; the full details need the key.
+
+Host, Origin and `Sec-Fetch-Site` are checked on every path, the public ones included, and before the
+key: a non-loopback Host the config does not name is `403`, a `Sec-Fetch-Site: cross-site` request is
+`403`, and an Origin that is neither this server's own nor in `server.cors` is `403`.
+
+The key is a single line in `local-keys/service.key` at the repository root, mode 0600, gitignored.
+`GUI_SERVICE_KEY` holds it directly, `GUI_SERVICE_KEY_FILE` names a file, and otherwise this
+repository's file is used, then the `OSScreenObserver` checkout beside it.
+
+**Limit:** the key is a file, so a program running as the same user can read it. It stops a browser on
+another origin and a caller that cannot read the file; it does not stop the user's own processes.
+
+## Approvals
+
+A risky tool call waits for a person instead of running. `risk.py` classifies the call from the call
+alone, never from screen text the model quotes back: `shell_run` and `desktop_launch` always; a file
+write or delete; an unknown tool; a committing key (Enter, Delete, ctrl+Enter, alt+F4); typing into a
+password field; a click or invoke whose target is named send, submit, delete, buy, pay and similar; a
+coordinate click with no known element; browser navigation to another site.
+
+`safety.approval` is `risky` (default), `each` (every call waits) or `off`. A request can only make it
+stricter, and `safety.approval_allow_all` decides whether `allow_all` is offered (600 s, then it ends).
+
+A waiting call answers dispatch with `{"error":{"code":"ApprovalRequired",...}}`, and the loop emits an
+`approval_required` event carrying the `call_id`, the tool, the reason and the options. The arguments
+are masked: a long single token, a key, a password field's value.
+
+```
+GET  /api/approvals              -> {"ok":true,"approvals":[...]}     oldest first, masked
+POST /api/approvals/{call_id}    {"decision":"allow_once"|"allow_all"|"deny"}
+POST /api/task/{task_id}/approve {"decision":..., "call_id":...}      the oldest when call_id is omitted
+```
+
+Allowing runs the call itself and returns its result, so the caller never re-dispatches it. A denied or
+unknown call runs nothing.
+
 ---
 
 ### GET /api/healthz
