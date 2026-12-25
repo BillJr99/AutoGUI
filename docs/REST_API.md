@@ -160,20 +160,38 @@ password field; a click or invoke whose target is named send, submit, delete, bu
 coordinate click with no known element; browser navigation to another site.
 
 `safety.approval` is `risky` (default), `each` (every call waits) or `off`. A request can only make it
-stricter, and `safety.approval_allow_all` decides whether `allow_all` is offered (600 s, then it ends).
+stricter.
 
-A waiting call answers dispatch with `{"error":{"code":"ApprovalRequired",...}}`, and the loop emits an
-`approval_required` event carrying the `call_id`, the tool, the reason and the options. The arguments
-are masked: a long single token, a key, a password field's value.
+A waiting call answers dispatch with `{"error":{"code":"waiting_approval",...}}`, and the loop emits an
+`approval_request` event carrying `approval_id`, `tool_name`, `args`, `reason` and `expires_at`. The
+arguments are masked: a long single token, a key, a password field's value.
 
 ```
-GET  /api/approvals              -> {"ok":true,"approvals":[...]}     oldest first, masked
-POST /api/approvals/{call_id}    {"decision":"allow_once"|"allow_all"|"deny"}
-POST /api/task/{task_id}/approve {"decision":..., "call_id":...}      the oldest when call_id is omitted
+GET  /api/approvals                     -> {"ok":true,"approvals":[...]}   oldest first, masked
+POST /api/task/{task_id}/approve        {"approval_id":..., "approved":bool}
 ```
 
-Allowing runs the call itself and returns its result, so the caller never re-dispatches it. A denied or
-unknown call runs nothing.
+`POST /api/task/{task_id}/approve` is the only answer route, and its body is exactly those two fields.
+A missing field or a non-bool `approved` is 422; an unknown or already answered `approval_id` is 409.
+Nothing defaults to a decision and nothing takes "the oldest". Allowing runs the call through the
+normal dispatch path (dry-run, action scope and the tool's own checks are applied again) and returns
+its result. A denied call runs nothing and the model is told. A call no one answers within 10 minutes
+is denied, and the model is told.
+
+A waiting call carries `waiting_approval` with `approval_id`, `tool_name`, `args` (masked), `reason`
+and `expires_at`, and the loop emits an `approval_request` step with the same fields.
+
+## Pause, resume, stop, redirect
+
+```
+POST /api/task/{task_id}/pause      -> {"ok":true,"status":"paused"}
+POST /api/task/{task_id}/resume     -> {"ok":true,"status":"running"}
+POST /api/task/{task_id}/stop       -> {"ok":true,"status":"cancelled"}   terminal
+POST /api/task/{task_id}/redirect   {"text":"..."}                        400 when blank
+```
+
+A pause stops the loop after the step it is in, never mid-tool-call. A redirect's text becomes the next
+user turn: the loop takes it once and clears it. Stop is terminal and drops a running model call.
 
 ---
 

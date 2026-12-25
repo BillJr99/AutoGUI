@@ -215,6 +215,15 @@ class AgentTUIRenderMixin(_Base):
                     log.write(f"[bold red]  ✗ ERROR: {event.content}[/bold red]")
                     self._log_session(f"ERROR [{iteration}]: {event.content}")
 
+                elif event.kind == "approval_request":
+                    self._update_status("Waiting for approval")
+                    log.write(
+                        f"[yellow]  ? {event.data.get('tool_name')}: "
+                        f"{event.data.get('reason')} "
+                        f"(approval {event.data.get('approval_id')}, "
+                        f"expires {event.data.get('expires_at')})[/yellow]")
+                    self._log_session(f"APPROVAL_REQUEST {event.data}")
+
                 elif event.kind == "pause":
                     self._update_status("Paused")
                     log.write(f"[yellow]  ⏸ {event.content}[/yellow]")

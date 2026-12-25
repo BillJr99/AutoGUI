@@ -36,6 +36,7 @@ import json
 import logging
 import platform as _platform
 import re
+import time
 import traceback
 from trace import TraceWriter
 from typing import Any, AsyncIterator, Callable
@@ -111,14 +112,59 @@ def _b64_decode(b64: str) -> bytes:
         return b""
 
 
+async def _await_approval(agent: "Agent", pending: dict, event_yield) -> tuple[str | None, str]:
+    """Wait for one approval to be answered.
+
+    Returns ``(message, result)``: *message* is what the model is told (``None`` when the call ran),
+    and *result* is the approved call's own result JSON. The poll expires the registry's queue on the
+    deadline, so a call no person answers within the timeout is denied and the model is told.
+    """
+    approval_id = pending["approval_id"]
+    deadline = float(pending["expires_at"])
+    registry = agent._registry
+    approved_result: str = "{}"
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            registry.expire_approvals(deadline + 1)
+            reason = registry.denied_reason(approval_id) or "denied"
+            return (
+                f"[Approval {approval_id} for {pending['tool_name']} was {reason}. The call did "
+                f"not run. Choose another way, or ask the user.]"
+            ), approved_result
+        answered = [e for e in registry.pending_approvals() if e["approval_id"] == approval_id]
+        if not answered:
+            # it was answered: approved calls run themselves, denied ones are recorded
+            denied = registry.denied_reason(approval_id)
+            if denied:
+                reason = denied
+                return (
+                    f"[Approval {approval_id} for {pending['tool_name']} was {reason}. The call "
+                    f"did not run. Choose another way, or ask the user.]"
+                ), approved_result
+            return None, _approved_result(registry, approval_id)
+        if event_yield is not None:
+            event_yield(AgentEvent(
+                kind="approval_request",
+                content=f"{pending['tool_name']} needs approval: {pending['reason']}",
+                data=dict(pending, call_id=pending.get("call_id", "")),
+            ))
+        await asyncio.sleep(1.0)
+
+
+def _approved_result(registry, approval_id: str) -> str:
+    """The result of an approved call, from the registry's record of it."""
+    return getattr(registry, "_approved_results", {}).get(approval_id, "{}")
+
+
 def _pending_approval(result_json: str) -> dict | None:
-    """The pending-approval block of a dispatch result, if it is one."""
+    """The waiting-approval block of a dispatch result, if it is one."""
     try:
         body = json.loads(result_json)
     except (TypeError, json.JSONDecodeError):
         return None
     error = body.get("error") if isinstance(body, dict) else None
-    if isinstance(error, dict) and error.get("code") == "ApprovalRequired":
+    if isinstance(error, dict) and error.get("code") == "waiting_approval":
         return error
     return None
 
@@ -1484,13 +1530,31 @@ class Agent(
                 pending = _pending_approval(result_json)
                 if pending is not None and event_yield is not None:
                     event_yield(AgentEvent(
-                        kind="approval_required",
-                        content=f"{pending['tool']} needs approval: {pending['reason']}",
-                        data={**pending, "call_id": call_id},
+                        kind="approval_request",
+                        content=f"{pending['tool_name']} needs approval: {pending['reason']}",
+                        data={
+                            "approval_id": pending["approval_id"],
+                            "tool_name": pending["tool_name"],
+                            "args": pending["args"],
+                            "reason": pending["reason"],
+                            "expires_at": pending["expires_at"],
+                            "call_id": call_id,
+                        },
                     ))
                     return StepVerdict.BLOCKED, "waiting for approval", iterations, None
-                # A risky call waits: report it as its own event, and leave the loop's
-                # history to the person's decision.
+                if pending is not None:
+                    # Not streaming: wait for the person, then tell the model what happened. A
+                    # timeout is a denial, so the model is told rather than left waiting.
+                    outcome, approved_result = await _await_approval(self, pending, event_yield)
+                    if outcome is not None:
+                        local_history.append({
+                            "role": "user",
+                            "content": outcome,
+                        })
+                        return StepVerdict.BLOCKED, outcome, iterations, None
+                    # approved: resolve_approval ran the call itself, so its result is the step's
+                    # result for this tool
+                    result_json = approved_result
                 # Default verifier: enrich the result with a structured
                 # post-condition check so the model reads it before deciding
                 # the action succeeded.

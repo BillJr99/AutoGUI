@@ -128,8 +128,6 @@
   "safety": {
     "approval": "risky",
     "_approval": "risky (default): only the risky calls wait. each: every call waits. off: nothing waits. A request can only make this stricter.",
-    "approval_allow_all": false,
-    "_approval_allow_all": "Offer allow_all on a waiting call: it runs every risky call for 600 s.",
     "command_confirm_delay_seconds": 5,
     "dry_run": false,
     "allowed_apps": [],

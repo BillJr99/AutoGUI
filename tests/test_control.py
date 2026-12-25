@@ -124,3 +124,56 @@ async def test_the_loop_takes_a_redirect_as_the_next_instruction():
     ctl.request(ControlRequest.REDIRECT, instruction="now click Cancel")
     assert "Cancel" in _redirect_text(ctl)
     assert ctl.redirect_pending() is None
+
+
+# ---------------------------------------------------------------------------
+# The API endpoints
+# ---------------------------------------------------------------------------
+
+def _client_with_task(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    import api
+
+    monkeypatch.setenv("GUI_SERVICE_KEY", "made-up-key-for-the-control-tests")
+    api._SERVER_KEY = None
+    api.TASKS.clear()
+    api._TASK_HANDLES.clear()
+    client = TestClient(api.app, raise_server_exceptions=True, headers={"Host": "localhost"})
+    body = client.post("/api/task", json={"task": "control test"},
+                       headers={"X-Service-Key": "made-up-key-for-the-control-tests"}).json()
+    return client, body["task_id"], api
+
+
+def test_pause_resume_stop_and_redirect_endpoints(tmp_path, monkeypatch):
+    client, task_id, api = _client_with_task(monkeypatch, tmp_path)
+    header = {"X-Service-Key": "made-up-key-for-the-control-tests"}
+    task = api.TASKS[task_id]
+    task["control"] = control_state()
+
+    for action in ("pause", "resume", "stop"):
+        r = client.post(f"/api/task/{task_id}/{action}", headers=header)
+        assert r.status_code == 200, (action, r.text)
+    r = client.post(f"/api/task/{task_id}/redirect", json={"text": "go left instead"}, headers=header)
+    assert r.status_code == 200, r.text
+
+
+def test_redirect_requires_text(tmp_path, monkeypatch):
+    client, task_id, api = _client_with_task(monkeypatch, tmp_path)
+    header = {"X-Service-Key": "made-up-key-for-the-control-tests"}
+    api.TASKS[task_id]["control"] = control_state()
+    r = client.post(f"/api/task/{task_id}/redirect", json={"text": "   "}, headers=header)
+    assert r.status_code == 400
+
+
+def test_an_unknown_task_is_404(tmp_path, monkeypatch):
+    client, _, _ = _client_with_task(monkeypatch, tmp_path)
+    header = {"X-Service-Key": "made-up-key-for-the-control-tests"}
+    for action in ("pause", "resume", "stop"):
+        assert client.post(f"/api/task/no-such-id/{action}", headers=header).status_code == 404
+
+
+def control_state():
+    from agent.control import ControlState
+
+    return ControlState()

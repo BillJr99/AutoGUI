@@ -54,7 +54,9 @@ def _fresh_client() -> TestClient:
 
 
 TEST_KEY = "made-up-test-key-0123456789abcdef0123456789abcdef"
-KEY_HEADER = {"X-Service-Key": TEST_KEY}
+# Host is set explicitly: the gate's loopback list is the production one (no "testserver" in it), so
+# the client says which host it is rather than the list being widened for a test.
+KEY_HEADER = {"X-Service-Key": TEST_KEY, "Host": "localhost"}
 
 
 def _wait_for_status(client: TestClient, task_id: str, target_statuses: set[str], timeout: float = 5.0) -> dict:
@@ -364,30 +366,6 @@ class TestCancelTask:
 # ---------------------------------------------------------------------------
 # POST /api/task/{task_id}/approve
 # ---------------------------------------------------------------------------
-
-class TestApproveTask:
-    """The approve endpoint resolves a task's waiting call, or says there is none."""
-
-    def test_approve_nonexistent_task_returns_404(self):
-        client = _fresh_client()
-        r = client.post("/api/task/no-such-id/approve", headers=KEY_HEADER)
-        assert r.status_code == 404
-
-    def test_approve_with_nothing_waiting_is_not_ok(self):
-        client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "approve me"}, headers=KEY_HEADER).json()["task_id"]
-        data = client.post(f"/api/task/{task_id}/approve", headers=KEY_HEADER).json()
-        assert data["ok"] is False
-        assert data["error"]["code"] == "NotFound"
-
-    def test_approve_an_unknown_call_id_is_not_found(self):
-        client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "approve me"}, headers=KEY_HEADER).json()["task_id"]
-        data = client.post(f"/api/task/{task_id}/approve",
-                           json={"decision": "allow_once", "call_id": "nope"}, headers=KEY_HEADER).json()
-        assert data["ok"] is False
-        assert data["error"]["code"] == "NotFound"
-
 
 # ---------------------------------------------------------------------------
 # SSE stream — basic smoke test (not a full event-stream parse)

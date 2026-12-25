@@ -33,7 +33,7 @@ import re
 import secrets
 import time
 import traceback
-from typing import Any, Callable
+from typing import Callable
 
 import platform_detect
 import risk
@@ -45,8 +45,8 @@ from .shell_fs import ShellFsToolsMixin
 
 logger = logging.getLogger(__name__)
 
-# How long "allow all" lasts, in seconds. Short on purpose: it is a one-task concession, not a mode.
-APPROVAL_ALL_TTL_S = 600.0
+# A waiting call with no answer for this long is a denial, and the model is told.
+APPROVAL_TIMEOUT_S = 600.0
 
 
 # ---------------------------------------------------------------------------
@@ -70,10 +70,11 @@ class ToolRegistry(
 
     def __init__(self, cfg: dict):
         self._cfg = cfg
-        # Approval: a risky call waits here until a person answers. Keyed by call id.
+        # Approval: a risky call waits here until a person answers. Keyed by approval id.
         self._pending: dict[str, dict] = {}
-        self._approval_all_until: float = 0.0
-        self._allow_all_config = bool((cfg.get("safety") or {}).get("approval_allow_all", False))
+        self._denied: dict[str, str] = {}
+        # The result of each approved call, so the loop can read it back after the wait.
+        self._approved_results: dict[str, str] = {}
         self._tools_cfg = cfg.get("tools", {})
         self._agent_cfg = cfg.get("agent", {})
         self._safety_cfg = cfg.get("safety", {})
@@ -315,91 +316,117 @@ class ToolRegistry(
 
     def _needs_approval(self, tool_name: str, arguments: dict) -> tuple[bool, str]:
         """Whether this call waits, and why. ``approval=off`` never waits."""
-        mode = self.approval_mode()
+        mode = self.approvals_cfg(arguments)
         if mode == "off":
             return False, ""
         if mode == "each":
             return True, "safety.approval is each: every call waits"
         return risk.risk_of(tool_name, arguments)
 
+    def approvals_cfg(self, arguments: dict) -> str:
+        """The mode for this call: a request field can only make it stricter."""
+        mode = self.approval_mode()
+        requested = str((arguments or {}).get("_approval", "") or "").lower()
+        if requested in ("risky", "each", "off"):
+            # stricter only: off cannot be relaxed by a request, and a stricter mode wins
+            order = {"off": 0, "risky": 1, "each": 2}
+            return requested if order[requested] > order[mode] else mode
+        return mode
+
     def _approval_gate(self, tool_name: str, arguments: dict) -> dict | None:
-        """``None`` to run now, else the pending-call dict that makes dispatch wait."""
-        if time.monotonic() < self._approval_all_until:
-            return None
+        """``None`` to run now, else the pending-call dict that makes dispatch wait.
+
+        The queued entry keeps the real arguments in a private field (``_real_args``) that
+        ``pending_approvals`` and the log never carry: the person and the model see the masked ones.
+        """
         risky, reason = self._needs_approval(tool_name, arguments)
         if not risky:
             return None
-        call_id = secrets.token_urlsafe(16)
-        options = ["allow_once", "deny"]
-        if self._allow_all_config:
-            options.append("allow_all")
+        approval_id = secrets.token_urlsafe(16)
+        now = time.time()
         entry = {
-            "call_id": call_id,
-            "tool": tool_name,
+            "approval_id": approval_id,
+            "tool_name": tool_name,
             "reason": reason,
             "args": risk.mask_arguments(tool_name, arguments),
-            "options": options,
-            "queued_at": time.time(),
+            "expires_at": now + APPROVAL_TIMEOUT_S,
+            "queued_at": now,
+            "_real_args": arguments,
         }
-        self._pending[call_id] = entry
+        self._pending[approval_id] = entry
         logger.info("[tools.py:approval] %s waits for approval: %s", tool_name, reason)
         return {
             "error": {
-                "code": "ApprovalRequired",
+                "code": "waiting_approval",
                 "message": f"{tool_name} needs approval: {reason}",
-                "call_id": call_id,
-                "tool": tool_name,
+                "approval_id": approval_id,
+                "tool_name": tool_name,
                 "reason": reason,
                 "args": entry["args"],
-                "options": options,
+                "expires_at": entry["expires_at"],
             }
         }
 
     def pending_approvals(self) -> list[dict]:
-        """The calls waiting, oldest first. The pending call's args are masked."""
-        return [dict(entry) for entry in self._pending.values()]
+        """The calls waiting, oldest first. No real arguments, ever."""
+        return [
+            {k: v for k, v in entry.items() if not k.startswith("_")}
+            for entry in self._pending.values()
+        ]
 
-    async def resolve_approval(self, call_id: str, decision: str) -> dict:
-        """``allow_once``, ``allow_all`` or ``deny`` for one queued call. Returns what ran.
+    async def resolve_approval(self, approval_id: str, approved) -> dict:
+        """Approve or deny one waiting call, exactly once.
 
-        ``allow_once`` and ``allow_all`` set the decision and run the call itself, so the caller never
-        re-dispatches and the call runs exactly once. ``deny`` sets nothing and runs nothing.
+        ``approved`` is a bool; anything else (a missing field, a string) is refused rather than
+        defaulted, so a caller that sends no decision cannot run the call.
+
+        Approval runs the call through ``dispatch`` again with a private flag, so the approved call
+        takes the same path as any other: dry-run, action scope and the tool's own checks are all
+        applied again. A second answer, an unknown id, or an expired one is a conflict and runs
+        nothing.
         """
-        entry = self._pending.pop(call_id, None)
+        if not isinstance(approved, bool):
+            return {"error": {"code": "bad_request",
+                              "message": "approved must be a boolean"}}
+        entry = self._pending.pop(approval_id, None)
         if entry is None:
-            return {"error": "no such pending call", "call_id": call_id}
-        decision = (decision or "").strip().lower()
-        if decision not in ("allow_once", "allow_all", "deny"):
-            self._pending[call_id] = entry
-            return {"error": "unknown decision", "options": entry["options"]}
-        if decision == "deny":
-            logger.info("[tools.py:approval] denied: %s", entry["tool"])
-            return {"ok": False, "denied": True, "tool": entry["tool"]}
-        if decision == "allow_all":
-            self._approval_all_until = time.monotonic() + APPROVAL_ALL_TTL_S
-        return {"ok": True, "tool": entry["tool"], "result": await self._run(entry)}
+            return {"error": {"code": "already_resolved",
+                              "message": f"no waiting approval {approval_id}"}}
+        if time.time() > entry["expires_at"]:
+            self._denied[approval_id] = "timed out"
+            return {"error": {"code": "already_resolved", "message": "approval timed out"}}
+        if not approved:
+            self._denied[approval_id] = "denied"
+            logger.info("[tools.py:approval] denied: %s", entry["tool_name"])
+            return {"ok": False, "denied": True, "tool_name": entry["tool_name"],
+                    "reason": "denied"}
+        # The approved call goes through the normal dispatch body, so dry-run, action scope and the
+        # tool's own checks are applied again rather than skipped.
+        result = await self.dispatch(
+            entry["tool_name"], entry["_real_args"], _approved=approval_id)
+        if isinstance(result, str):
+            self._approved_results[approval_id] = result
+        return {"ok": True, "tool_name": entry["tool_name"], "result": result}
 
-    async def _run(self, entry: dict) -> Any:
-        """Run one queued call's function. The gate is already passed."""
-        fn = self._dispatch.get(entry["tool"])
-        if fn is None:
-            return {"error": f"Unknown tool: {entry['tool']}"}
-        try:
-            return await fn(**entry["args"])
-        except TypeError as e:
-            return {"error": str(e)}
+    def denied_reason(self, approval_id: str) -> str | None:
+        """Why an approval was denied (a timeout or a person), for the model's message."""
+        return self._denied.get(approval_id)
 
-    def approval_all_active(self) -> bool:
-        return time.monotonic() < self._approval_all_until
+    def expire_approvals(self, now: float | None = None) -> int:
+        """Deny every waiting call past its deadline. Returns how many were denied.
 
-    def expire_approvals(self, ttl: float | None = None) -> int:
-        """Drop every queued call and end allow-all. Returns how many were dropped."""
-        dropped = len(self._pending)
-        self._pending.clear()
-        self._approval_all_until = 0.0
-        return dropped
+        ``now`` is a test hook: pass a time after every deadline to deny the whole queue at once.
+        """
+        now = time.time() if now is None else now
+        expired = [k for k, v in self._pending.items() if now > v["expires_at"]]
+        for approval_id in expired:
+            self._denied[approval_id] = "timed out"
+            del self._pending[approval_id]
+        return len(expired)
 
-    async def dispatch(self, tool_name: str, arguments: dict) -> str:
+    async def dispatch(self, tool_name: str, arguments: dict, *, _approved: str | None = None) -> str:
+        """Run one tool call. ``_approved`` marks a call a person has approved: it skips the queue
+        but nothing else, so dry-run, action scope and the tool's own checks run again."""
         fn = self._dispatch.get(tool_name)
         if fn is None:
             return json.dumps({"error": f"Unknown tool: {tool_name}"})
@@ -411,9 +438,10 @@ class ToolRegistry(
 
         # Approval: a risky call waits for a person. It is queued, and the caller (the loop, the
         # controller, the REST API) gets a plain dict saying so; nothing has run.
-        gate = self._approval_gate(tool_name, arguments)
-        if gate is not None:
-            return json.dumps(gate)
+        if _approved is None:
+            gate = self._approval_gate(tool_name, arguments)
+            if gate is not None:
+                return json.dumps(gate)
 
         # Dry-run: short-circuit any state-changing tool with a synthetic
         # result.  Read-only tools still execute so the model can reason

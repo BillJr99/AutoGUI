@@ -66,6 +66,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 import service_key
+from agent.control import ControlRequest
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -271,6 +272,7 @@ app = FastAPI(
 
 _SERVER_KEY: bytes | None = None
 _PUBLIC_PATHS = {"/api/healthz"}
+_origin_host = ""
 
 
 def _server_key() -> bytes:
@@ -297,8 +299,7 @@ def _host_ok(host: str) -> bool:
         name = name[1:].split("]", 1)[0]
     elif ":" in name:
         name = name.rsplit(":", 1)[0]
-    # ``testserver`` is what the TestClient sends; the tests exercise the gate, not the name.
-    if name in ("localhost", "::1", "testserver") or name.startswith("127."):
+    if name in ("localhost", "::1") or name.startswith("127."):
         return True
     allowed = BASE_CONFIG.get("server", {}).get("allowed_hosts", []) or []
     return name in [str(a).strip().lower() for a in allowed]
@@ -308,11 +309,13 @@ def _origin_ok(origin: str | None) -> bool:
     """The server's own origin, or one in the CORS list. A page's origin is never a pass by itself."""
     if not origin:
         return True
-    host = f"{get_api_host()}:{get_api_port()}"
-    own = [f"http://{host}", f"https://{host}"]
-    for cand in own:
-        if origin == cand:
-            return True
+    # The request's own Host, once _host_ok has accepted it: comparing with the bind address would
+    # refuse the page when the server binds 0.0.0.0 or the caller used localhost against 127.0.0.1.
+    host = _origin_host
+    if host:
+        for scheme in ("http", "https"):
+            if origin == f"{scheme}://{host}":
+                return True
     allowed = BASE_CONFIG.get("server", {}).get("cors", []) or []
     return origin in [str(a) for a in allowed]
 
@@ -326,6 +329,7 @@ async def _service_key_gate(request: Request, call_next):
         return JSONResponse(status_code=403, content={"ok": False, "error": {"code": "Forbidden", "message": "cross-site request"}})
     if not _origin_ok(request.headers.get("origin")):
         return JSONResponse(status_code=403, content={"ok": False, "error": {"code": "Forbidden", "message": "origin not allowed"}})
+    _origin_host = request.headers.get("host", "")
     path = request.url.path
     if path in _PUBLIC_PATHS:
         return await call_next(request)
@@ -827,28 +831,98 @@ async def cancel_task(task_id: str):
     return {"ok": True, "note": "Task was not running"}
 
 
+def _task_control(task: dict):
+    """The control state for a task, made on first use. One per task, shared with its agent."""
+    state = task.get("control")
+    if state is None:
+        from agent.control import ControlState
+        state = ControlState()
+        task["control"] = state
+    agent = task.get("agent")
+    if agent is not None and getattr(agent, "_control", None) is None:
+        agent._control = state
+    return state
+
+
+@app.post("/api/task/{task_id}/pause")
+async def pause_task(task_id: str):
+    """Pause: the loop stops after the step it is in, never mid-tool-call."""
+    task = _task_or_404(task_id)
+    _task_control(task).request(ControlRequest.PAUSE)
+    task["status"] = "paused"
+    return {"ok": True, "status": "paused"}
+
+
+@app.post("/api/task/{task_id}/resume")
+async def resume_task(task_id: str):
+    task = _task_or_404(task_id)
+    _task_control(task).request(ControlRequest.RESUME)
+    task["status"] = "running"
+    return {"ok": True, "status": "running"}
+
+
+@app.post("/api/task/{task_id}/stop")
+async def stop_task(task_id: str):
+    """Stop is terminal. A running model call is dropped."""
+    task = _task_or_404(task_id)
+    _task_control(task).request(ControlRequest.STOP)
+    asyncio_task = _TASK_HANDLES.get(task_id)
+    if asyncio_task and not asyncio_task.done():
+        asyncio_task.cancel()
+    task["status"] = "cancelled"
+    task["finished_at"] = datetime.now(timezone.utc).isoformat()
+    return {"ok": True, "status": "cancelled"}
+
+
+@app.post("/api/task/{task_id}/redirect")
+async def redirect_task(task_id: str, body: dict):
+    """The text becomes the next user turn: the loop takes it once and clears it."""
+    task = _task_or_404(task_id)
+    text = str((body or {}).get("text") or "").strip()
+    if not text:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "error": {"code": "validation_error", "message": "text is required"}})
+    _task_control(task).request(ControlRequest.REDIRECT, instruction=text)
+    task["status"] = "running"
+    return {"ok": True, "status": "running", "redirect": text}
+
+
 @app.get("/api/approvals")
 async def list_approvals():
     """The tool calls waiting for a person, oldest first. Args are masked."""
     return {"ok": True, "approvals": _registries_pending()}
 
 
-@app.post("/api/approvals/{call_id}")
-async def resolve_approval(call_id: str, body: dict):
-    """``allow_once``, ``allow_all`` or ``deny`` for one waiting call.
+@app.post("/api/task/{task_id}/approve")
+async def approve_task(task_id: str, body: dict):
+    """Answer one waiting call: ``{"approval_id": ..., "approved": bool}``.
 
-    Allow runs the call itself and returns its result, so the caller never
-    re-dispatches it.
+    Exactly the contract's body. A missing field, a non-bool ``approved``, an unknown or already
+    answered id is an error status, never a default and never "the oldest".
     """
-    decision = str((body or {}).get("decision") or "").strip().lower()
-    if decision not in ("allow_once", "allow_all", "deny"):
-        return {"ok": False, "error": {"code": "BadRequest",
-                                        "message": "decision must be allow_once, allow_all or deny"}}
-    for registry in _all_registries():
-        if any(p["call_id"] == call_id for p in registry.pending_approvals()):
-            result = await registry.resolve_approval(call_id, decision)
-            return {"ok": True, **result}
-    return {"ok": False, "error": {"code": "NotFound", "message": f"no pending call {call_id}"}}
+    task = _task_or_404(task_id)
+    if not isinstance(body, dict) or "approval_id" not in body or "approved" not in body:
+        return JSONResponse(status_code=422, content={
+            "ok": False, "error": {"code": "validation_error",
+                                    "message": "approval_id and approved are required"}})
+    approval_id = body["approval_id"]
+    approved = body["approved"]
+    if not isinstance(approved, bool):
+        return JSONResponse(status_code=422, content={
+            "ok": False, "error": {"code": "validation_error",
+                                    "message": "approved must be a boolean"}})
+    registry = getattr(task.get("agent"), "_registry", None)
+    if registry is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "error": {"code": "already_resolved", "message": "task has no registry"}})
+    if not any(p["approval_id"] == approval_id for p in registry.pending_approvals()):
+        return JSONResponse(status_code=409, content={
+            "ok": False, "error": {"code": "already_resolved",
+                                    "message": f"no waiting approval {approval_id}"}})
+    result = await registry.resolve_approval(approval_id, approved)
+    if "error" in result:
+        return JSONResponse(status_code=409, content={"ok": False, "error": result["error"]})
+    return {"ok": True, **result}
 
 
 def _all_registries() -> list:
@@ -876,32 +950,6 @@ def _registry_task_id(registry) -> str:
         if agent is not None and getattr(agent, "_registry", None) is registry:
             return task_id
     return ""
-
-
-@app.post("/api/task/{task_id}/approve")
-async def approve_task(task_id: str, body: dict | None = None):
-    """
-    Approve a task's waiting call, or the oldest one for that task.
-
-    ``{"decision": "allow_once"|"allow_all"|"deny"}`` resolves ``call_id``;
-    with no call_id, the task's oldest waiting call is taken. This is the
-    per-task spelling of POST /api/approvals/{call_id}.
-    """
-    task = _task_or_404(task_id)
-    decision = str((body or {}).get("decision") or "allow_once").strip().lower()
-    call_id = (body or {}).get("call_id") or ""
-    registry = getattr(task.get("agent"), "_registry", None)
-    if registry is None:
-        return {"ok": False, "error": {"code": "NotFound", "message": "task has no registry"}}
-    if not call_id:
-        pending = registry.pending_approvals()
-        if not pending:
-            return {"ok": False, "error": {"code": "NotFound", "message": "nothing is waiting"}}
-        call_id = pending[0]["call_id"]
-    if not any(p["call_id"] == call_id for p in registry.pending_approvals()):
-        return {"ok": False, "error": {"code": "NotFound", "message": f"no pending call {call_id}"}}
-    result = await registry.resolve_approval(call_id, decision)
-    return {"ok": True, **result}
 
 
 # ---------------------------------------------------------------------------

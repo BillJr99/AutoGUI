@@ -9,8 +9,8 @@ AgentEvent kinds
                  still follows as a normal "text" event.
   "tool_call"  — The model is about to invoke a tool (name + args).
   "tool_result" — The result of a tool call.
-  "approval_required" — A risky call is waiting for a person; data carries the
-                 call_id, the tool, the reason and the options.
+  "approval_request" — A risky call is waiting for a person; data carries
+                 approval_id, tool_name, args, reason, expires_at.
   "error"      — An error occurred (message included).
   "done"       — Loop has ended; includes finish_reason and iteration count.
 """
@@ -30,7 +30,7 @@ class AgentEvent:
     ------
     kind : str
         One of "text", "text_delta", "tool_call", "tool_result",
-        "approval_required", "error",
+        "approval_request", "error",
         "done".
     content : str
         Human-readable content string appropriate to the kind.

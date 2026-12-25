@@ -610,6 +610,9 @@ between steps; it never pre-empts a running tool call.
 | `Ctrl+X` | Stop now. Stop is terminal. |
 | `Ctrl+D` | Redirect: send the current input as the new direction. The loop takes it once, at its next checkpoint, and clears it. |
 
+The same four are HTTP: `POST /api/task/{id}/pause`, `/resume`, `/stop`, `/redirect` with `{"text":...}`
+(400 when blank).
+
 A pause stops the agent after the step it is in, not mid-call, so nothing is left half-done. A hand-over
 emits a `hand_over` event and stops, so the next session starts clean.
 
@@ -620,10 +623,10 @@ command, a launch, a file write or delete, a committing key, typing into a passw
 something named send or delete, a coordinate click, browser navigation to another site, and any tool
 not on the known list. The classification reads the call, not screen text the model quotes back.
 
-`safety.approval` is `risky` (only the risky calls wait), `each` (every call waits) or `off`. A waiting
-call is reported as an `approval_required` event and by `GET /api/approvals`; `POST
-/api/approvals/{call_id}` allows it once, allows every risky call for 600 s (`allow_all`, only offered
-when `safety.approval_allow_all` is true), or denies it.
+`safety.approval` is `risky` (only the risky calls wait), `each` (every call waits) or `off`. A request
+can only make it stricter. A waiting call is reported as an `approval_request` event and by `GET
+/api/approvals`; `POST /api/task/{id}/approve` with `{"approval_id":...,"approved":bool}` allows or
+denies that one call. A call no one answers within 10 minutes is denied, and the model is told.
 
 ### Security and network bind address
 

@@ -168,7 +168,9 @@ def client(key_dir, monkeypatch):
     api_module._SERVER_KEY = None
     api_module.TASKS.clear()
     api_module._TASK_HANDLES.clear()
-    return TestClient(api_module.app, raise_server_exceptions=True)
+    # The TestClient sends Host: testserver; the gate's loopback list is the production one, so the
+    # test sets the host it wants rather than widening the list.
+    return TestClient(api_module.app, raise_server_exceptions=True, headers={"Host": "localhost"})
 
 
 def test_healthz_without_key_says_only_that_a_key_is_required(client):

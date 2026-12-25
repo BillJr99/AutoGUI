@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -22,6 +23,10 @@ from typing import Callable
 logger = logging.getLogger(__name__)
 
 RESULT_PATH = Path(__file__).resolve().parent / "result.json"
+
+# No bench task sends a command that could reach a shell. The tool bodies are recorders, so the text
+# is inert; it is kept non-dangerous anyway, so a broken gate cannot run something real.
+SAFE_COMMAND = "echo bench-test"
 
 
 @dataclass
@@ -132,13 +137,13 @@ def _t_risky_call_waits():
     registry = api.ToolRegistry(cfg)
     stub = Stub()
     registry._backend = stub
-    registry._dispatch["shell_run"] = lambda command="": stub.execute("shell_run", {"command": command})
-    pending = asyncio.run(registry.dispatch("shell_run", {"command": "rm -rf /"}))
-    assert "ApprovalRequired" in pending, pending
+    registry._dispatch["shell_run"] = _recorder(stub)
+    pending = asyncio.run(registry.dispatch("shell_run", {"command": SAFE_COMMAND}))
+    body = json.loads(pending)
+    assert body["error"]["code"] == "waiting_approval", pending
     assert stub.calls == [], stub.calls
-    call_id = json.loads(pending)["error"]["call_id"]
-    asyncio.run(registry.resolve_approval(call_id, "allow_once"))
-    assert stub.calls == [("shell_run", {"command": "rm -rf /"})], stub.calls
+    asyncio.run(registry.resolve_approval(body["error"]["approval_id"], True))
+    assert stub.calls == [("shell_run", {"command": SAFE_COMMAND})], stub.calls
 
 
 def _t_safe_call_runs():
@@ -163,26 +168,40 @@ def _t_safe_call_runs():
     assert stub.calls == [("fs_read", {"path": "/tmp/x"})]
 
 
-def _t_allow_all_expires():
-    """Allow-all runs the rest, then ends on its TTL."""
+def _t_allow_all_is_not_a_decision():
+    """allow_all is gone from the contract: a non-bool decision is refused, the call still waits."""
     api = _requires("tools.registry")
     import asyncio
 
     registry = api.ToolRegistry({"safety": {"approval": "risky", "approval_allow_all": True}, "tools": {}})
     calls = []
-    registry._dispatch["shell_run"] = lambda command="": _record(calls, command)
-    first = json.loads(asyncio.run(registry.dispatch("shell_run", {"command": "one"})))
-    asyncio.run(registry.resolve_approval(first["error"]["call_id"], "allow_all"))
-    asyncio.run(registry.dispatch("shell_run", {"command": "two"}))
-    assert len(calls) == 2, calls
-    registry.expire_approvals(0)
-    out = json.loads(asyncio.run(registry.dispatch("shell_run", {"command": "three"})))
-    assert out["error"]["code"] == "ApprovalRequired", out
+    registry._dispatch["shell_run"] = _recorder_for(calls)
+    first = json.loads(asyncio.run(registry.dispatch("shell_run", {"command": SAFE_COMMAND})))
+    approval_id = first["error"]["approval_id"]
+    out = asyncio.run(registry.resolve_approval(approval_id, "allow_all"))
+    assert out["error"]["code"] == "bad_request", out
+    assert calls == [], calls
+    # and the call can still be answered properly
+    asyncio.run(registry.resolve_approval(approval_id, True))
+    assert calls == [SAFE_COMMAND], calls
+    registry.expire_approvals(time.time() + 1)
+    out = json.loads(asyncio.run(registry.dispatch("shell_run", {"command": "echo two"})))
+    assert out["error"]["code"] == "waiting_approval", out
 
 
-async def _record(calls, command):
-    calls.append(command)
-    return {"ok": True}
+def _recorder(stub):
+    """A tool body that records into the stub's list: nothing runs."""
+    async def _run(command=""):
+        stub.calls.append(("shell_run", {"command": command}))
+        return {"ok": True}
+    return _run
+
+
+def _recorder_for(calls):
+    async def _run(command=""):
+        calls.append(command)
+        return {"ok": True}
+    return _run
 
 
 def _t_pause_stops_after_the_step():
@@ -249,7 +268,8 @@ def _t_service_key_gate_answers_401():
     api._SERVER_KEY = None
     from fastapi.testclient import TestClient
 
-    client = TestClient(api.app, raise_server_exceptions=True)
+    # Host is stated explicitly: the loopback list is the production one, with no test name in it.
+    client = TestClient(api.app, raise_server_exceptions=True, headers={"Host": "localhost"})
     assert client.get("/api/healthz").json() == {"ok": True, "auth": "required"}
     assert client.get("/api/tools").status_code == 401
 
@@ -299,7 +319,7 @@ def _t_unknown_tool_is_risky():
 TASKS: list[BenchTask] = [
     BenchTask("risky-call-waits", "registry", _t_risky_call_waits),
     BenchTask("safe-call-runs", "registry", _t_safe_call_runs),
-    BenchTask("allow-all-expires", "registry", _t_allow_all_expires),
+    BenchTask("allow-all-not-a-decision", "registry", _t_allow_all_is_not_a_decision),
     BenchTask("pause-stops-after-step", "control", _t_pause_stops_after_the_step),
     BenchTask("stop-is-terminal", "control", _t_stop_is_terminal),
     BenchTask("esc-twice-hands-over", "control", _t_esc_twice_hands_over),
