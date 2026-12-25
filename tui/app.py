@@ -19,11 +19,14 @@ Key bindings
 ------------
   Enter       — Submit input
   Ctrl+C      — Exit
-  Ctrl+P      — Command palette (type "model" → Change Model to switch models)
+  Ctrl+P      — Resume a paused task (the command palette is F1 → type "model")
   Ctrl+R      — Reset conversation history
   Ctrl+S      — Save conversation to JSONL history file
   Ctrl+T      — Toggle tool output visibility
-  Escape      — Cancel ongoing agent task (best-effort)
+  Escape      — Ignore once, pause on the next press, hand over on the third
+  Ctrl+P      — Resume a paused task
+  Ctrl+X      — Stop the task now (terminal)
+  Ctrl+D      — Redirect: send the current input as a new direction
   F1          — Show help overlay
 """
 
@@ -88,7 +91,10 @@ class AgentTUI(
         Binding("ctrl+s", "save", "Save", show=True),
         Binding("ctrl+t", "toggle_tools", "Tools", show=True),
         Binding("f1", "help", "Help", show=True),
-        Binding("escape", "cancel_task", "Cancel", show=False),
+        Binding("escape", "cancel_task", "Esc: pause / hand over", show=True),
+        Binding("ctrl+p", "resume", "Resume", show=False),
+        Binding("ctrl+x", "stop_task", "Stop", show=True),
+        Binding("ctrl+d", "redirect", "Redirect", show=True),
     ]
 
     status_text = reactive("Ready")

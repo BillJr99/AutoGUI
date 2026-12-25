@@ -590,6 +590,21 @@ a page from another origin cannot use a key it cannot have.
 **Limit:** the key is a file, so any program running as the same user can read it. It stops a browser on
 another origin and a caller that cannot read that file; it does not stop the user's own processes.
 
+### Pausing, redirecting and handing over
+
+The agent's control state is a small machine (`agent/control.py`) the loop reads at a checkpoint
+between steps; it never pre-empts a running tool call.
+
+| | |
+|---|---|
+| `Esc` | Ignore once. The next press inside the window pauses; the third hands the session over. |
+| `Ctrl+P` | Resume a paused task. |
+| `Ctrl+X` | Stop now. Stop is terminal. |
+| `Ctrl+D` | Redirect: send the current input as the new direction. The loop takes it once, at its next checkpoint, and clears it. |
+
+A pause stops the agent after the step it is in, not mid-call, so nothing is left half-done. A hand-over
+emits a `hand_over` event and stops, so the next session starts clean.
+
 ### Approvals
 
 A risky tool call waits for a person instead of running. Which calls are risky is `risk.py`: a shell

@@ -67,6 +67,7 @@ from tools import ToolRegistry
 from watchdog import Watchdog
 
 from .bon import BonMixin
+from .control import ControlState
 from .dispatch import DispatchMixin
 from .events import AgentEvent
 from .guards import GuardsMixin
@@ -77,6 +78,28 @@ from .recovery import RecoveryMixin
 
 logger = logging.getLogger(__name__)
 
+
+def _control_event(control: ControlState, kind: str):
+    """The event for a control transition, or None when there is nothing to report."""
+    if kind == "pause" and control.is_paused():
+        return AgentEvent(kind="pause", content="Paused. Resume, stop, or redirect the next message.",
+                           data={})
+    if kind == "hand_over" and control.is_hand_over():
+        return AgentEvent(kind="hand_over",
+                          content="Handing over. The session stops; the next session takes over.",
+                          data={})
+    return None
+
+
+def _redirect_text(control: ControlState) -> str | None:
+    """The next user message's instruction, once, as the text the loop should follow."""
+    instruction = control.take_redirect()
+    if not instruction:
+        return None
+    return (
+        f"[Redirect] The user's latest message changes direction. Follow this instead of the "
+        f"current plan: {instruction}"
+    )
 
 def _pending_approval(result_json: str) -> dict | None:
     """The pending-approval block of a dispatch result, if it is one."""
@@ -128,6 +151,10 @@ class Agent(
         self._agent_cfg = cfg.get("agent", {})
         self._max_iterations: int = self._agent_cfg.get("max_iterations", 30)
         self._event_sink = event_sink
+        # Pause/resume/stop/redirect and the Esc-twice hand-over. One small state machine the loop
+        # reads at a checkpoint: it never pre-empts a running tool call.
+        self._control = ControlState(esc_window_s=float(
+            (self._agent_cfg.get("control", {}) or {}).get("esc_window_seconds", 1.5)))
 
         # Load prompt files; fall back to config system_prompt for the base if missing.
         self._prompts = PromptLoader(cfg.get("prompts_dir", "prompts"))

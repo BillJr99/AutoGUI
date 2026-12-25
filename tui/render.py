@@ -215,6 +215,20 @@ class AgentTUIRenderMixin(_Base):
                     log.write(f"[bold red]  ✗ ERROR: {event.content}[/bold red]")
                     self._log_session(f"ERROR [{iteration}]: {event.content}")
 
+                elif event.kind == "pause":
+                    self._update_status("Paused")
+                    log.write(f"[yellow]  ⏸ {event.content}[/yellow]")
+                    self._log_session("PAUSE")
+
+                elif event.kind == "hand_over":
+                    self._update_status("Handing over")
+                    log.write(f"[yellow]  ⇄ {event.content}[/yellow]")
+                    self._log_session("HAND_OVER")
+
+                elif event.kind == "redirect":
+                    log.write(f"[cyan]  → {event.content}[/cyan]")
+                    self._log_session("REDIRECT")
+
                 elif event.kind == "done":
                     iters = event.data.get("iterations", "?")
                     reason = event.data.get("finish_reason", "done")
