@@ -211,6 +211,20 @@ def test_a_made_up_cookie_is_not_a_session(client):
     assert r.json()["error"]["code"] == "Unauthorized"
 
 
+def test_a_whitespace_only_env_key_is_ignored(key_dir, monkeypatch):
+    """GUI_SERVICE_KEY='   ' is an unset variable someone padded, not a key."""
+    monkeypatch.setenv("GUI_SERVICE_KEY", "   ")
+    monkeypatch.setenv("GUI_SERVICE_KEY_FILE", str(key_dir / "local-keys" / "service.key"))
+    assert sk.load_key() == (key_dir / "local-keys" / "service.key").read_bytes().strip()
+
+
+def test_key_matches_refuses_an_all_whitespace_pair():
+    """A blank value must not match a blank key: trim before testing emptiness."""
+    assert sk.key_matches(b" ", b" ") is False
+    assert sk.key_matches(b"\n", b"\t") is False
+    assert sk.key_matches(None, b" ") is False
+
+
 def test_wrong_key_is_401(client):
     r = client.get("/api/tools", headers={sk.HEADER: "wrong"})
     assert r.status_code == 401

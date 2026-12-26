@@ -62,7 +62,8 @@ def _read(path: Path) -> bytes | None:
 
 def load_key(root: Path | None = None, *, siblings: tuple[str, ...] = SIBLING_KEY_DIRS) -> bytes | None:
     """The key to serve with: the environment, then a named file, then this repo, then its siblings."""
-    from_env = os.environ.get("GUI_SERVICE_KEY")
+    # A whitespace-only value is not a key: it is an unset variable someone padded.
+    from_env = (os.environ.get("GUI_SERVICE_KEY") or "").strip()
     if from_env:
         return from_env.encode()
     named = os.environ.get("GUI_SERVICE_KEY_FILE")
@@ -113,12 +114,16 @@ def key_matches(provided: bytes | None, expected: bytes) -> bool:
     """Constant-time compare of two keys as bytes.
 
     Surrounding whitespace is trimmed on both sides: the key lives in a file that ends with a newline,
-    and a caller that reads that file verbatim (the documented way) must still be admitted. A key is
-    never all whitespace, so trimming cannot turn an empty header into a match.
+    and a caller that reads that file verbatim (the documented way) must still be admitted.
+
+    Trim before testing emptiness, so an all-whitespace value is refused rather than becoming ``b""``
+    and matching a blank key.
     """
-    if not provided or not expected:
+    left = provided.strip() if provided else b""
+    right = expected.strip() if expected else b""
+    if not left or not right:
         return False
-    return hmac.compare_digest(provided.strip(), expected.strip())
+    return hmac.compare_digest(left, right)
 
 
 def key_permissions(path: Path) -> str:
