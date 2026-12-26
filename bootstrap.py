@@ -113,7 +113,7 @@ def _start_api_background():
 
     The default host binds to loopback only.  Setting
     AUTOGUI_API_HOST=0.0.0.0 is the explicit opt-in to exposing the
-    unauthenticated API on ALL network interfaces (e.g. for Docker
+    API without the service key on ALL network interfaces (e.g. for Docker
     deployments where the container boundary provides isolation) — a
     prominent warning is logged in that case.  Set
     AUTOGUI_DISABLE_API=1 to disable the API entirely.

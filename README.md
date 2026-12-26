@@ -568,9 +568,78 @@ python api.py
 AUTOGUI_DRY_RUN=true python api.py
 ```
 
+### The GUI service key
+
+Every route of the REST API except `/api/healthz` takes a shared GUI service key in the
+`X-Service-Key` header, compared as bytes with `hmac.compare_digest`. The key is a single line of 43
+characters in `local-keys/service.key` at the repository root, mode 0600, gitignored. It is looked up
+in this order:
+
+1. `GUI_SERVICE_KEY` (the key itself, for a container or a unit test);
+2. `GUI_SERVICE_KEY_FILE` (a path to a key file);
+3. this repository's `local-keys/service.key`;
+4. the `OSScreenObserver` checkout beside it.
+
+`scripts/generate_service_key.py` creates the file if it is missing, refuses to write when git does not
+ignore it, never prints the key, and can `--rotate` or `--copy-from` another repository's key. A server
+with no key makes its own at start, so nothing runs without one.
+
+Host, Origin and `Sec-Fetch-Site` are checked before the key on every path, including the public ones, so
+a page from another origin cannot use a key it cannot have.
+
+**Limit:** the key is a file, so any program running as the same user can read it. It stops a browser on
+another origin and a caller that cannot read that file; it does not stop the user's own processes.
+
+### The bench
+
+`python -m bench` runs a fixed set of 14 deterministic tasks against stubs: a risky call waits, a
+safe call runs, allow-all expires, a pause stops after the step, stop is terminal, Esc hands over, a
+redirect is taken once, the picture budget stops at five, an unchanged screen is not sent, the service
+key gate answers 401, the perception bundle has one shape, and the risk table reads the call rather
+than the screen text. It prints a table and writes `bench/result.json`. CI runs it on every push.
+
+### Pausing, redirecting and handing over
+
+The agent's control state is a small machine (`agent/control.py`) the loop reads at a checkpoint
+between steps; it never pre-empts a running tool call.
+
+| | |
+|---|---|
+| `Esc` | Ignore once. The next press inside the window pauses; the third hands the session over. |
+| `Ctrl+P` | Resume a paused task. |
+| `Ctrl+X` | Stop now. Stop is terminal. |
+| `Ctrl+D` | Redirect: send the current input as the new direction. The loop takes it once, at its next checkpoint, and clears it. |
+
+The same four are HTTP: `POST /api/task/{id}/pause`, `/resume`, `/stop`, `/redirect` with `{"text":...}`
+(400 when blank).
+
+A pause stops the agent after the step it is in, not mid-call, so nothing is left half-done. A hand-over
+emits a `hand_over` event and stops, so the next session starts clean.
+
+### Approvals
+
+A risky tool call waits for a person instead of running. Which calls are risky is `risk.py`: a shell
+command, a launch, a file write, a committing key (Enter, Delete, ctrl+Enter, alt+F4, cmd+q, ctrl+q,
+ctrl+shift+w, shift+Delete, Backspace), typing into a password field or a terminal, a click whose real
+target is named send or delete, a coordinate click with no element behind it, browser navigation to
+another site, and any tool not on the known list.
+
+The classification reads the **context the registry built from its own observations**, never the words
+the model put in its arguments. A model that writes `{"x": 5, "y": 5, "name": "logo"}` cannot make a
+click harmless by naming it, and a selector such as `#delete-account` still waits even though the model
+chose it. The registry keeps the marks a marked screenshot drew, the element it resolved for a click,
+the real active window, and the browser's real address; a typing or key call with none of those on
+record waits rather than acting blind. Screen text can raise a risk, never lower one.
+
+`safety.approval` is `risky` (only the risky calls wait), `each` (every call waits) or `off`. A request
+can only make it stricter. A waiting call is reported as an `approval_request` event and by `GET
+/api/approvals`; `POST /api/task/{id}/approve` with `{"approval_id":...,"approved":bool}` allows or
+denies that one call. A call no one answers within 10 minutes is denied, and the model is told.
+
 ### Security and network bind address
 
-> **The REST API has no authentication and binds to loopback
+> **The REST API takes the GUI service key (X-Service-Key) on every route
+> except /api/healthz, and binds to loopback
 > (`127.0.0.1`) by default.**  Exposing it on other interfaces is an
 > explicit opt-in: set `AUTOGUI_API_HOST=0.0.0.0` only when the runtime
 > boundary (Docker container, VM, firewall) provides the network
@@ -1246,7 +1315,7 @@ self._register(
   excluded from git via `.gitignore`.
 - **Desktop control** — the agent operates at OS level: it can click anything and type
   anywhere.  Only run on machines and accounts where you accept this capability.
-- **REST API** — no authentication is enforced; the server binds to loopback
+- **REST API** — every route takes the GUI service key (`X-Service-Key`); the server binds to loopback
   (`127.0.0.1`) by default.  Setting `AUTOGUI_API_HOST=0.0.0.0` is the explicit
   opt-in for exposing the API on all interfaces (e.g. Docker, where the shipped
   `Dockerfile` sets it so published ports work) — a warning is logged whenever the

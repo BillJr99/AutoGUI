@@ -13,8 +13,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from textual.reactive import reactive
-from textual.widgets import RichLog
+from textual.widgets import Input, RichLog
 from textual.worker import Worker, WorkerState
+
+from agent.control import ControlRequest
 
 from .screens import HelpScreen, ModelPickerScreen, _InputModal
 
@@ -244,9 +246,58 @@ class AgentTUIActionsMixin(_Base):
         )
 
     async def action_cancel_task(self) -> None:
+        """Esc: ignore once, pause on the next press inside the window, hand over on the third.
+
+        The first press while running is a no-op, so an accidental Esc does not stop a task. The
+        second pause request makes the agent stop after the step it is in, and the third hands the
+        session over. The state machine decides; this only reports it.
+        """
+        log = self.query_one("#conversation", RichLog)
+        if not (self._active_task and self._active_task.state in (WorkerState.PENDING, WorkerState.RUNNING)):
+            return
+        outcome = self._agent._control.esc()
+        if outcome == "hand_over":
+            self._agent._control.request(ControlRequest.STOP)
+            log.write("[yellow]Handing over — the session stops.[/yellow]")
+        elif outcome == "pause":
+            self._agent._control.request(ControlRequest.PAUSE)
+            log.write("[dim]Pausing after this step…[/dim]")
+        else:
+            log.write("[dim]Esc ignored — press again to pause.[/dim]")
+
+    async def action_resume(self) -> None:
+        """Resume a paused task."""
+        if self._agent._control.is_paused():
+            self._agent._control.request(ControlRequest.RESUME)
+            self.query_one("#conversation", RichLog).write("[dim]Resuming…[/dim]")
+
+    async def action_stop_task(self) -> None:
+        """Stop the task now. Stop is terminal."""
+        self._agent._control.request(ControlRequest.STOP)
         if self._active_task and self._active_task.state in (WorkerState.PENDING, WorkerState.RUNNING):
             self._active_task.cancel()
-            self.query_one("#conversation", RichLog).write("[dim]Cancelling…[/dim]")
+        self.query_one("#conversation", RichLog).write("[dim]Stopping…[/dim]")
+
+    async def action_redirect(self) -> None:
+        """Send the current input as a redirect: the loop takes it at its next checkpoint.
+
+        The message is a direction change, not a new task: it is queued and consumed once.
+        """
+        instruction = self._current_input()
+        if not instruction.strip():
+            self.query_one("#conversation", RichLog).write(
+                "[yellow]Type the new direction first, then redirect.[/yellow]")
+            return
+        self._agent._control.request(ControlRequest.REDIRECT, instruction=instruction)
+        self.query_one("#conversation", RichLog).write("[dim]Redirect queued for the next step.[/dim]")
+        self.query_one("#input-bar", Input).value = ""
+
+    def _current_input(self) -> str:
+        """The text in the input bar, or "" when there is no bar (a test or a headless run)."""
+        try:
+            return self.query_one("#input-bar", Input).value
+        except Exception:
+            return ""
 
     async def action_help(self) -> None:
         await self.push_screen(HelpScreen(self._tool_names))

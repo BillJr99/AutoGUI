@@ -30,7 +30,8 @@ AUTOGUI_API_HOST    Bind address (default: ``127.0.0.1``).
                     ``AUTOGUI_API_HOST=0.0.0.0`` to explicitly opt in to
                     exposing the API on all interfaces (e.g. for Docker
                     deployments where the container boundary provides
-                    isolation).  The API has no authentication — a
+                    isolation).  The API takes the GUI service key (X-Service-Key) on
+                    every route but /api/healthz — a
                     prominent warning is logged whenever the effective
                     bind address is not loopback.
 OPENWEBUI_BASE_URL  OpenWebUI base URL when no config file is present.
@@ -52,6 +53,7 @@ import json
 import logging
 import logging.handlers
 import os
+import secrets
 import time
 import uuid
 from datetime import datetime, timezone
@@ -62,6 +64,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
+
+import service_key
+from agent.control import ControlRequest
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -131,7 +136,7 @@ def get_api_host() -> str:
 
     Defaults to loopback (``127.0.0.1``).  Setting
     ``AUTOGUI_API_HOST=0.0.0.0`` is the explicit opt-in for exposing the
-    unauthenticated API on all interfaces (e.g. inside a Docker container
+    API without the service key on all interfaces (e.g. inside a Docker container
     whose boundary provides the isolation).
     """
     return os.environ.get("AUTOGUI_API_HOST", DEFAULT_API_HOST)
@@ -154,7 +159,7 @@ def warn_if_nonloopback_host(host: str) -> bool:
     if is_loopback_host(host):
         return False
     logger.warning(
-        "SECURITY: unauthenticated desktop-control API exposed to the network "
+        "SECURITY: desktop-control API exposed to the network "
         "(binding to %s). Anyone who can reach this address can control the "
         "desktop. Set AUTOGUI_API_HOST=127.0.0.1 for loopback-only use, or "
         "ensure the runtime boundary (container/VM/firewall) provides isolation.",
@@ -256,6 +261,111 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url="/redoc",
 )
+
+# ---------------------------------------------------------------------------
+# The service key and the browser checks
+# ---------------------------------------------------------------------------
+# Every route takes X-Service-Key (hmac-compared as bytes) except /api/healthz, which answers only
+# {"ok":true,"auth":"required"} without it. The browser checks run first: a cross-site request is 403
+# even with the right key, so the key is not the only thing standing between the desktop and a page.
+# The key never reaches a response, a log line or a URL.
+
+_SERVER_KEY: bytes | None = None
+_PUBLIC_PATHS = {"/api/healthz"}
+_origin_host = ""
+
+
+def _server_key() -> bytes:
+    """The key this server serves with, made and written once at startup."""
+    global _SERVER_KEY
+    if _SERVER_KEY is None:
+        _SERVER_KEY = service_key.ensure_key(siblings=service_key.SIBLING_KEY_DIRS_BWU) or b""
+        if not _SERVER_KEY:
+            raise RuntimeError("no GUI service key available; run scripts/generate_service_key.py")
+    return _SERVER_KEY
+
+
+def _host_ok(host: str) -> bool:
+    """A loopback name, or one the config names. ``[::1]:port`` is a loopback name.
+
+    A request with no Host at all is not a browser request the check is about (a test client, a
+    healthcheck, a curl on the loopback socket): it is passed to the key, which is the thing that
+    stops it.
+    """
+    if not host:
+        return True
+    name = host.strip().lower()
+    if name.startswith("["):
+        name = name[1:].split("]", 1)[0]
+    elif ":" in name:
+        name = name.rsplit(":", 1)[0]
+    if name in ("localhost", "::1") or name.startswith("127."):
+        return True
+    allowed = BASE_CONFIG.get("server", {}).get("allowed_hosts", []) or []
+    return name in [str(a).strip().lower() for a in allowed]
+
+
+def _origin_ok(origin: str | None) -> bool:
+    """The server's own origin, or one in the CORS list. A page's origin is never a pass by itself."""
+    if not origin:
+        return True
+    # The request's own Host, once _host_ok has accepted it: comparing with the bind address would
+    # refuse the page when the server binds 0.0.0.0 or the caller used localhost against 127.0.0.1.
+    host = _origin_host
+    if host:
+        for scheme in ("http", "https"):
+            if origin == f"{scheme}://{host}":
+                return True
+    allowed = BASE_CONFIG.get("server", {}).get("cors", []) or []
+    return origin in [str(a) for a in allowed]
+
+
+@app.middleware("http")
+async def _service_key_gate(request: Request, call_next):
+    # The browser checks, for every path including the public ones.
+    if not _host_ok(request.headers.get("host", "")):
+        return JSONResponse(status_code=403, content={"ok": False, "error": {"code": "Forbidden", "message": "host not allowed"}})
+    if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+        return JSONResponse(status_code=403, content={"ok": False, "error": {"code": "Forbidden", "message": "cross-site request"}})
+    if not _origin_ok(request.headers.get("origin")):
+        return JSONResponse(status_code=403, content={"ok": False, "error": {"code": "Forbidden", "message": "origin not allowed"}})
+    _origin_host = request.headers.get("host", "")
+    path = request.url.path
+    if path in _PUBLIC_PATHS:
+        return await call_next(request)
+    # The inspector's own session cookie stands in for the key, same-origin only. The cookie value is
+    # one this server issued: a made-up one is a 401.
+    provided = request.headers.get(service_key.HEADER, "").encode()
+    if not provided:
+        cookie = request.cookies.get(service_key.COOKIE_NAME)
+        if cookie and _session_ok(cookie, request):
+            provided = _server_key()
+    if not service_key.key_matches(provided, _server_key()):
+        return JSONResponse(status_code=401, content={"ok": False, "error": {"code": "Unauthorized"}})
+    return await call_next(request)
+
+
+_SESSIONS: dict[str, float] = {}
+
+
+def _session_ok(token: str, request: Request) -> bool:
+    """True when this server issued that exact cookie and it has not expired."""
+    issued = _SESSIONS.get(token)
+    if issued is None:
+        return False
+    if time.monotonic() > issued:
+        _SESSIONS.pop(token, None)
+        return False
+    # same-origin only: a cross-site request carrying the cookie is refused above, and the cookie is
+    # SameSite=Strict, so this is the second line rather than the first
+    return request.headers.get("sec-fetch-site", "").lower() not in ("cross-site", "cross-site-site")
+
+
+def new_session() -> str:
+    """A random session cookie value, valid for COOKIE_TTL_S. In memory only."""
+    token = secrets.token_urlsafe(32)
+    _SESSIONS[token] = time.monotonic() + service_key.COOKIE_TTL_S
+    return token
 
 
 # ---------------------------------------------------------------------------
@@ -501,8 +611,14 @@ def _task_view(task: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 @app.get("/api/healthz")
-async def healthz():
-    """Liveness probe."""
+async def healthz(request: Request):
+    """Liveness probe.
+
+    Without the key this says only that one is required, so a healthcheck can use it without holding
+    the key. With the key it gives the full details.
+    """
+    if not service_key.key_matches(request.headers.get(service_key.HEADER, "").encode(), _server_key()):
+        return {"ok": True, "auth": "required"}
     return {
         "ok": True,
         "version": API_VERSION,
@@ -715,17 +831,128 @@ async def cancel_task(task_id: str):
     return {"ok": True, "note": "Task was not running"}
 
 
-@app.post("/api/task/{task_id}/approve")
-async def approve_task(task_id: str):
-    """
-    Approve a paused task (stub — human-in-the-loop not yet implemented).
+def _task_control(task: dict):
+    """The control state for a task, made on first use. One per task, shared with its agent."""
+    state = task.get("control")
+    if state is None:
+        from agent.control import ControlState
+        state = ControlState()
+        task["control"] = state
+    agent = task.get("agent")
+    if agent is not None and getattr(agent, "_control", None) is None:
+        agent._control = state
+    return state
 
-    This endpoint is reserved for future use: when confirm_countdown events
-    are extended to actually pause the agent and wait for external approval,
-    calling this will resume execution.  For now it always returns ok.
+
+@app.post("/api/task/{task_id}/pause")
+async def pause_task(task_id: str):
+    """Pause: the loop stops after the step it is in, never mid-tool-call."""
+    task = _task_or_404(task_id)
+    _task_control(task).request(ControlRequest.PAUSE)
+    task["status"] = "paused"
+    return {"ok": True, "status": "paused"}
+
+
+@app.post("/api/task/{task_id}/resume")
+async def resume_task(task_id: str):
+    task = _task_or_404(task_id)
+    _task_control(task).request(ControlRequest.RESUME)
+    task["status"] = "running"
+    return {"ok": True, "status": "running"}
+
+
+@app.post("/api/task/{task_id}/stop")
+async def stop_task(task_id: str):
+    """Stop is terminal. A running model call is dropped, and nothing a person had not answered runs."""
+    task = _task_or_404(task_id)
+    _task_control(task).request(ControlRequest.STOP)
+    registry = getattr(task.get("agent"), "_registry", None)
+    if registry is not None:
+        registry.deny_all("stopped")
+    asyncio_task = _TASK_HANDLES.get(task_id)
+    if asyncio_task and not asyncio_task.done():
+        asyncio_task.cancel()
+    task["status"] = "cancelled"
+    task["finished_at"] = datetime.now(timezone.utc).isoformat()
+    return {"ok": True, "status": "cancelled"}
+
+
+@app.post("/api/task/{task_id}/redirect")
+async def redirect_task(task_id: str, body: dict):
+    """The text becomes the next user turn: the loop takes it once and clears it."""
+    task = _task_or_404(task_id)
+    text = str((body or {}).get("text") or "").strip()
+    if not text:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "error": {"code": "validation_error", "message": "text is required"}})
+    _task_control(task).request(ControlRequest.REDIRECT, instruction=text)
+    task["status"] = "running"
+    return {"ok": True, "status": "running", "redirect": text}
+
+
+@app.get("/api/approvals")
+async def list_approvals():
+    """The tool calls waiting for a person, oldest first. Args are masked."""
+    return {"ok": True, "approvals": _registries_pending()}
+
+
+@app.post("/api/task/{task_id}/approve")
+async def approve_task(task_id: str, body: dict):
+    """Answer one waiting call: ``{"approval_id": ..., "approved": bool}``.
+
+    Exactly the contract's body. A missing field, a non-bool ``approved``, an unknown or already
+    answered id is an error status, never a default and never "the oldest".
     """
-    _task_or_404(task_id)  # validate task exists
-    return {"ok": True, "note": "approve is a stub — human-in-the-loop not yet implemented"}
+    task = _task_or_404(task_id)
+    if not isinstance(body, dict) or "approval_id" not in body or "approved" not in body:
+        return JSONResponse(status_code=422, content={
+            "ok": False, "error": {"code": "validation_error",
+                                    "message": "approval_id and approved are required"}})
+    approval_id = body["approval_id"]
+    approved = body["approved"]
+    if not isinstance(approved, bool):
+        return JSONResponse(status_code=422, content={
+            "ok": False, "error": {"code": "validation_error",
+                                    "message": "approved must be a boolean"}})
+    registry = getattr(task.get("agent"), "_registry", None)
+    if registry is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "error": {"code": "already_resolved", "message": "task has no registry"}})
+    if not any(p["approval_id"] == approval_id for p in registry.pending_approvals()):
+        return JSONResponse(status_code=409, content={
+            "ok": False, "error": {"code": "already_resolved",
+                                    "message": f"no waiting approval {approval_id}"}})
+    result = await registry.resolve_approval(approval_id, approved)
+    if "error" in result:
+        return JSONResponse(status_code=409, content={"ok": False, "error": result["error"]})
+    return {"ok": True, **result}
+
+
+def _all_registries() -> list:
+    """Every registry this server has made, so a waiting call is found on any of them."""
+    seen = []
+    for task in TASKS.values():
+        agent = task.get("agent")
+        registry = getattr(agent, "_registry", None) if agent is not None else None
+        if registry is not None and registry not in seen:
+            seen.append(registry)
+    return seen
+
+
+def _registries_pending() -> list[dict]:
+    pending: list[dict] = []
+    for registry in _all_registries():
+        for entry in registry.pending_approvals():
+            pending.append({**entry, "task_id": _registry_task_id(registry)})
+    return sorted(pending, key=lambda e: e["queued_at"])
+
+
+def _registry_task_id(registry) -> str:
+    for task_id, task in TASKS.items():
+        agent = task.get("agent")
+        if agent is not None and getattr(agent, "_registry", None) is registry:
+            return task_id
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -738,7 +965,7 @@ if __name__ == "__main__":
     port = get_api_port()
     # Default binds to loopback (127.0.0.1).  Set AUTOGUI_API_HOST=0.0.0.0
     # to explicitly opt in to all-interface exposure (Docker etc.) — the API
-    # has no authentication and should not be reachable from untrusted networks.
+    # has no service key and should not be reachable from untrusted networks.
     host = get_api_host()
     warn_if_nonloopback_host(host)
     logger.info("Starting AutoGUI REST API on %s:%d (dry_run=%s)", host, port, DRY_RUN)

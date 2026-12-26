@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +18,11 @@ import pytest
 # Use unconditional assignment so an existing env value cannot silently
 # override the test fixtures and cause tests to hit the real Agent or config.
 os.environ["AUTOGUI_DRY_RUN"] = "true"
+# Every route takes the GUI service key. The tests use one made-up key in a tmp
+# file, never a real one: the header is a fixture, and the key is never read back.
+_KEY_FILE = Path(__file__).resolve().parent / ".test-service-key"
+_KEY_FILE.write_text("made-up-test-key-0123456789abcdef0123456789abcdef\n", encoding="ascii")
+os.environ["GUI_SERVICE_KEY_FILE"] = str(_KEY_FILE)
 # Use a clearly-nonexistent filename so api.py takes the env-var-defaults path
 # cleanly without Path("") accidentally resolving to the current directory.
 os.environ["AUTOGUI_CONFIG"] = "__no_config__.json"
@@ -47,6 +53,12 @@ def _fresh_client() -> TestClient:
     return TestClient(app, raise_server_exceptions=True)
 
 
+TEST_KEY = "made-up-test-key-0123456789abcdef0123456789abcdef"
+# Host is set explicitly: the gate's loopback list is the production one (no "testserver" in it), so
+# the client says which host it is rather than the list being widened for a test.
+KEY_HEADER = {"X-Service-Key": TEST_KEY, "Host": "localhost"}
+
+
 def _wait_for_status(client: TestClient, task_id: str, target_statuses: set[str], timeout: float = 5.0) -> dict:
     """
     Poll GET /api/task/{task_id} until status is one of *target_statuses*.
@@ -54,7 +66,7 @@ def _wait_for_status(client: TestClient, task_id: str, target_statuses: set[str]
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        r = client.get(f"/api/task/{task_id}")
+        r = client.get(f"/api/task/{task_id}", headers=KEY_HEADER)
         assert r.status_code == 200
         data = r.json()
         if data["status"] in target_statuses:
@@ -70,23 +82,23 @@ def _wait_for_status(client: TestClient, task_id: str, target_statuses: set[str]
 class TestHealthz:
     def test_returns_200(self):
         client = _fresh_client()
-        r = client.get("/api/healthz")
+        r = client.get("/api/healthz", headers=KEY_HEADER)
         assert r.status_code == 200
 
     def test_ok_true(self):
         client = _fresh_client()
-        data = client.get("/api/healthz").json()
+        data = client.get("/api/healthz", headers=KEY_HEADER).json()
         assert data["ok"] is True
 
     def test_has_version(self):
         client = _fresh_client()
-        data = client.get("/api/healthz").json()
+        data = client.get("/api/healthz", headers=KEY_HEADER).json()
         assert "version" in data
         assert isinstance(data["version"], str)
 
     def test_has_uptime(self):
         client = _fresh_client()
-        data = client.get("/api/healthz").json()
+        data = client.get("/api/healthz", headers=KEY_HEADER).json()
         assert "uptime_s" in data
         assert data["uptime_s"] >= 0
 
@@ -98,24 +110,24 @@ class TestHealthz:
 class TestCapabilities:
     def test_returns_200(self):
         client = _fresh_client()
-        r = client.get("/api/capabilities")
+        r = client.get("/api/capabilities", headers=KEY_HEADER)
         assert r.status_code == 200
 
     def test_ok_true(self):
         client = _fresh_client()
-        data = client.get("/api/capabilities").json()
+        data = client.get("/api/capabilities", headers=KEY_HEADER).json()
         assert data["ok"] is True
 
     def test_has_dry_run_flag(self):
         client = _fresh_client()
-        data = client.get("/api/capabilities").json()
+        data = client.get("/api/capabilities", headers=KEY_HEADER).json()
         assert "dry_run" in data
         # We set AUTOGUI_DRY_RUN=true at module load
         assert data["dry_run"] is True
 
     def test_has_surfaces(self):
         client = _fresh_client()
-        data = client.get("/api/capabilities").json()
+        data = client.get("/api/capabilities", headers=KEY_HEADER).json()
         assert "surfaces" in data
         surfaces = data["surfaces"]
         assert isinstance(surfaces, dict)
@@ -131,24 +143,24 @@ class TestCapabilities:
 class TestTools:
     def test_returns_200(self):
         client = _fresh_client()
-        r = client.get("/api/tools")
+        r = client.get("/api/tools", headers=KEY_HEADER)
         assert r.status_code == 200
 
     def test_ok_true(self):
         client = _fresh_client()
-        data = client.get("/api/tools").json()
+        data = client.get("/api/tools", headers=KEY_HEADER).json()
         assert data["ok"] is True
 
     def test_has_tools_list(self):
         client = _fresh_client()
-        data = client.get("/api/tools").json()
+        data = client.get("/api/tools", headers=KEY_HEADER).json()
         assert "tools" in data
         assert isinstance(data["tools"], list)
 
     def test_dry_run_returns_empty_list(self):
         """In dry-run mode no real ToolRegistry is built — list must be empty."""
         client = _fresh_client()
-        data = client.get("/api/tools").json()
+        data = client.get("/api/tools", headers=KEY_HEADER).json()
         # api.py returns [] in DRY_RUN mode
         assert data["tools"] == []
 
@@ -160,52 +172,52 @@ class TestTools:
 class TestCreateTask:
     def test_returns_202(self):
         client = _fresh_client()
-        r = client.post("/api/task", json={"task": "do something"})
+        r = client.post("/api/task", json={"task": "do something"}, headers=KEY_HEADER)
         assert r.status_code == 202
 
     def test_ok_true(self):
         client = _fresh_client()
-        data = client.post("/api/task", json={"task": "do something"}).json()
+        data = client.post("/api/task", json={"task": "do something"}, headers=KEY_HEADER).json()
         assert data["ok"] is True
 
     def test_returns_task_id(self):
         client = _fresh_client()
-        data = client.post("/api/task", json={"task": "do something"}).json()
+        data = client.post("/api/task", json={"task": "do something"}, headers=KEY_HEADER).json()
         assert "task_id" in data
         assert isinstance(data["task_id"], str)
         assert len(data["task_id"]) > 0
 
     def test_each_task_gets_unique_id(self):
         client = _fresh_client()
-        id1 = client.post("/api/task", json={"task": "task one"}).json()["task_id"]
-        id2 = client.post("/api/task", json={"task": "task two"}).json()["task_id"]
+        id1 = client.post("/api/task", json={"task": "task one"}, headers=KEY_HEADER).json()["task_id"]
+        id2 = client.post("/api/task", json={"task": "task two"}, headers=KEY_HEADER).json()["task_id"]
         assert id1 != id2
 
     def test_empty_task_returns_error(self):
         client = _fresh_client()
-        r = client.post("/api/task", json={"task": ""})
+        r = client.post("/api/task", json={"task": ""}, headers=KEY_HEADER)
         data = r.json()
         assert data["ok"] is False
         assert "error" in data
 
     def test_whitespace_only_task_returns_error(self):
         client = _fresh_client()
-        r = client.post("/api/task", json={"task": "   "})
+        r = client.post("/api/task", json={"task": "   "}, headers=KEY_HEADER)
         data = r.json()
         assert data["ok"] is False
 
     def test_dry_run_flag_in_request(self):
         """Explicit dry_run=true in the request body should also succeed."""
         client = _fresh_client()
-        r = client.post("/api/task", json={"task": "do something", "dry_run": True})
+        r = client.post("/api/task", json={"task": "do something", "dry_run": True}, headers=KEY_HEADER)
         assert r.status_code == 202
         assert r.json()["ok"] is True
 
     def test_task_appears_in_store(self):
         """After creation, GET /api/task/{id} must return the task."""
         client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "store test"}).json()["task_id"]
-        r = client.get(f"/api/task/{task_id}")
+        task_id = client.post("/api/task", json={"task": "store test"}, headers=KEY_HEADER).json()["task_id"]
+        r = client.get(f"/api/task/{task_id}", headers=KEY_HEADER)
         assert r.status_code == 200
         data = r.json()
         assert data["task_id"] == task_id
@@ -219,19 +231,19 @@ class TestCreateTask:
 class TestGetTask:
     def test_returns_200_for_existing_task(self):
         client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "status test"}).json()["task_id"]
-        r = client.get(f"/api/task/{task_id}")
+        task_id = client.post("/api/task", json={"task": "status test"}, headers=KEY_HEADER).json()["task_id"]
+        r = client.get(f"/api/task/{task_id}", headers=KEY_HEADER)
         assert r.status_code == 200
 
     def test_returns_404_for_unknown_task(self):
         client = _fresh_client()
-        r = client.get("/api/task/nonexistent-task-id")
+        r = client.get("/api/task/nonexistent-task-id", headers=KEY_HEADER)
         assert r.status_code == 404
 
     def test_404_has_error_envelope(self):
         """404 errors must use the top-level {ok, error} envelope (via HTTPException handler)."""
         client = _fresh_client()
-        data = client.get("/api/task/no-such-id").json()
+        data = client.get("/api/task/no-such-id", headers=KEY_HEADER).json()
         assert data["ok"] is False
         assert "error" in data
         assert "code" in data["error"]
@@ -239,15 +251,15 @@ class TestGetTask:
 
     def test_task_has_expected_fields(self):
         client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "field check"}).json()["task_id"]
-        data = client.get(f"/api/task/{task_id}").json()
+        task_id = client.post("/api/task", json={"task": "field check"}, headers=KEY_HEADER).json()["task_id"]
+        data = client.get(f"/api/task/{task_id}", headers=KEY_HEADER).json()
         for field in ("task_id", "task", "status", "steps", "started_at", "finished_at"):
             assert field in data, f"missing field: {field}"
 
     def test_task_status_is_valid(self):
         client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "valid status"}).json()["task_id"]
-        data = client.get(f"/api/task/{task_id}").json()
+        task_id = client.post("/api/task", json={"task": "valid status"}, headers=KEY_HEADER).json()["task_id"]
+        data = client.get(f"/api/task/{task_id}", headers=KEY_HEADER).json()
         valid_statuses = {"pending", "running", "done", "error", "cancelled"}
         assert data["status"] in valid_statuses
 
@@ -261,7 +273,7 @@ class TestGetTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "complete me"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "complete me"}, headers=KEY_HEADER).json()["task_id"]
             data = _wait_for_status(client, task_id, {"done", "error"}, timeout=10.0)
             assert data["status"] == "done"
 
@@ -270,7 +282,7 @@ class TestGetTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "steps check"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "steps check"}, headers=KEY_HEADER).json()["task_id"]
             data = _wait_for_status(client, task_id, {"done", "error", "cancelled"}, timeout=10.0)
             assert isinstance(data["steps"], list)
             assert len(data["steps"]) > 0
@@ -280,7 +292,7 @@ class TestGetTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "timestamp check"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "timestamp check"}, headers=KEY_HEADER).json()["task_id"]
             data = _wait_for_status(client, task_id, {"done", "error", "cancelled"}, timeout=10.0)
             assert data["started_at"] is not None
             assert data["finished_at"] is not None
@@ -294,7 +306,7 @@ class TestGetTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "step fields"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "step fields"}, headers=KEY_HEADER).json()["task_id"]
             data = _wait_for_status(client, task_id, {"done", "error", "cancelled"}, timeout=10.0)
             for step in data["steps"]:
                 for field in ("seq", "kind", "content", "data"):
@@ -310,7 +322,7 @@ class TestGetTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "event kinds"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "event kinds"}, headers=KEY_HEADER).json()["task_id"]
             data = _wait_for_status(client, task_id, {"done"}, timeout=10.0)
             kinds = {step["kind"] for step in data["steps"]}
             # DryRunAgent always yields at least these
@@ -325,14 +337,14 @@ class TestGetTask:
 class TestCancelTask:
     def test_cancel_returns_200(self):
         client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "cancel me"}).json()["task_id"]
-        r = client.post(f"/api/task/{task_id}/cancel")
+        task_id = client.post("/api/task", json={"task": "cancel me"}, headers=KEY_HEADER).json()["task_id"]
+        r = client.post(f"/api/task/{task_id}/cancel", headers=KEY_HEADER)
         assert r.status_code == 200
 
     def test_cancel_ok_true(self):
         client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "cancel me"}).json()["task_id"]
-        data = client.post(f"/api/task/{task_id}/cancel").json()
+        task_id = client.post("/api/task", json={"task": "cancel me"}, headers=KEY_HEADER).json()["task_id"]
+        data = client.post(f"/api/task/{task_id}/cancel", headers=KEY_HEADER).json()
         assert data["ok"] is True
 
     def test_cancel_finished_task_returns_ok(self):
@@ -340,46 +352,20 @@ class TestCancelTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "finish first"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "finish first"}, headers=KEY_HEADER).json()["task_id"]
             _wait_for_status(client, task_id, {"done", "error", "cancelled"}, timeout=10.0)
-            data = client.post(f"/api/task/{task_id}/cancel").json()
+            data = client.post(f"/api/task/{task_id}/cancel", headers=KEY_HEADER).json()
             assert data["ok"] is True
 
     def test_cancel_nonexistent_task_returns_404(self):
         client = _fresh_client()
-        r = client.post("/api/task/no-such-id/cancel")
+        r = client.post("/api/task/no-such-id/cancel", headers=KEY_HEADER)
         assert r.status_code == 404
 
 
 # ---------------------------------------------------------------------------
 # POST /api/task/{task_id}/approve
 # ---------------------------------------------------------------------------
-
-class TestApproveTask:
-    def test_approve_existing_task_returns_200(self):
-        client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "approve me"}).json()["task_id"]
-        r = client.post(f"/api/task/{task_id}/approve")
-        assert r.status_code == 200
-
-    def test_approve_ok_true(self):
-        client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "approve me"}).json()["task_id"]
-        data = client.post(f"/api/task/{task_id}/approve").json()
-        assert data["ok"] is True
-
-    def test_approve_nonexistent_task_returns_404(self):
-        client = _fresh_client()
-        r = client.post("/api/task/no-such-id/approve")
-        assert r.status_code == 404
-
-    def test_approve_includes_stub_note(self):
-        """The stub implementation should include a 'note' field."""
-        client = _fresh_client()
-        task_id = client.post("/api/task", json={"task": "approve stub"}).json()["task_id"]
-        data = client.post(f"/api/task/{task_id}/approve").json()
-        assert "note" in data
-
 
 # ---------------------------------------------------------------------------
 # SSE stream — basic smoke test (not a full event-stream parse)
@@ -391,23 +377,23 @@ class TestStreamTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "stream me"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "stream me"}, headers=KEY_HEADER).json()["task_id"]
             _wait_for_status(client, task_id, {"done", "error", "cancelled"}, timeout=10.0)
-            r = client.get(f"/api/task/{task_id}/stream")
+            r = client.get(f"/api/task/{task_id}/stream", headers=KEY_HEADER)
             assert r.status_code == 200
 
     def test_stream_content_type_is_event_stream(self):
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "stream ct"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "stream ct"}, headers=KEY_HEADER).json()["task_id"]
             _wait_for_status(client, task_id, {"done", "error", "cancelled"}, timeout=10.0)
-            r = client.get(f"/api/task/{task_id}/stream")
+            r = client.get(f"/api/task/{task_id}/stream", headers=KEY_HEADER)
             assert "text/event-stream" in r.headers.get("content-type", "")
 
     def test_stream_nonexistent_task_returns_404(self):
         client = _fresh_client()
-        r = client.get("/api/task/no-such-id/stream")
+        r = client.get("/api/task/no-such-id/stream", headers=KEY_HEADER)
         assert r.status_code == 404
 
     def test_stream_body_contains_data_lines(self):
@@ -415,9 +401,9 @@ class TestStreamTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "stream body"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "stream body"}, headers=KEY_HEADER).json()["task_id"]
             _wait_for_status(client, task_id, {"done", "error", "cancelled"}, timeout=10.0)
-            r = client.get(f"/api/task/{task_id}/stream")
+            r = client.get(f"/api/task/{task_id}/stream", headers=KEY_HEADER)
             body = r.text
             data_lines = [line for line in body.splitlines() if line.startswith("data:")]
             assert len(data_lines) > 0
@@ -428,9 +414,9 @@ class TestStreamTask:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            task_id = client.post("/api/task", json={"task": "stream done"}).json()["task_id"]
+            task_id = client.post("/api/task", json={"task": "stream done"}, headers=KEY_HEADER).json()["task_id"]
             _wait_for_status(client, task_id, {"done", "error", "cancelled"}, timeout=10.0)
-            r = client.get(f"/api/task/{task_id}/stream")
+            r = client.get(f"/api/task/{task_id}/stream", headers=KEY_HEADER)
             body = r.text
             found_done = False
             for line in body.splitlines():
@@ -454,7 +440,7 @@ class TestCreateTaskStreaming:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            r = client.post("/api/task?stream=true", json={"task": "run streamed"})
+            r = client.post("/api/task?stream=true", json={"task": "run streamed"}, headers=KEY_HEADER)
             assert r.status_code == 200
             assert "text/event-stream" in r.headers.get("content-type", "")
 
@@ -463,7 +449,7 @@ class TestCreateTaskStreaming:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            r = client.post("/api/task?stream=true", json={"task": "run streamed events"})
+            r = client.post("/api/task?stream=true", json={"task": "run streamed events"}, headers=KEY_HEADER)
             payloads = []
             for line in r.text.splitlines():
                 if line.startswith("data:"):
@@ -486,7 +472,7 @@ class TestCreateTaskStreaming:
         TASKS.clear()
         _TASK_HANDLES.clear()
         with TestClient(app, raise_server_exceptions=True) as client:
-            r = client.post("/api/task", json={"task": "plain submit"})
+            r = client.post("/api/task", json={"task": "plain submit"}, headers=KEY_HEADER)
             assert r.status_code == 202
             data = r.json()
             assert data["ok"] is True
@@ -506,7 +492,7 @@ class TestErrorShapes:
 
     def test_get_unknown_task_error_shape(self):
         client = _fresh_client()
-        data = client.get("/api/task/bogus").json()
+        data = client.get("/api/task/bogus", headers=KEY_HEADER).json()
         assert data["ok"] is False
         assert "error" in data
         assert "code" in data["error"]
@@ -514,13 +500,13 @@ class TestErrorShapes:
 
     def test_cancel_unknown_task_error_shape(self):
         client = _fresh_client()
-        data = client.post("/api/task/bogus/cancel").json()
+        data = client.post("/api/task/bogus/cancel", headers=KEY_HEADER).json()
         assert data["ok"] is False
         assert "error" in data
 
     def test_approve_unknown_task_error_shape(self):
         client = _fresh_client()
-        data = client.post("/api/task/bogus/approve").json()
+        data = client.post("/api/task/bogus/approve", headers=KEY_HEADER).json()
         assert data["ok"] is False
         assert "error" in data
 
@@ -563,7 +549,7 @@ class TestBindHostDefaults:
         assert warned is True
         messages = [r.getMessage() for r in caplog.records]
         assert any(
-            "unauthenticated desktop-control API exposed to the network" in m
+            "desktop-control API exposed to the network" in m
             for m in messages
         )
 

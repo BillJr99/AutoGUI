@@ -68,7 +68,7 @@ curl -s http://localhost:8002/api/task/3fa85f64-...
 | `AUTOGUI_CONFIG` | `config.json` | Path to the configuration file. If the file does not exist, the agent is configured from the `OPENWEBUI_*` variables below. An empty string means "no config file" and skips file loading entirely. |
 | `AUTOGUI_DRY_RUN` | `false` | Set to `true` to force all tasks through `DryRunAgent` — no desktop is touched, no OpenWebUI call is made. Useful for testing. |
 | `AUTOGUI_API_PORT` | `8002` | TCP port the API server listens on. |
-| `AUTOGUI_API_HOST` | `127.0.0.1` | Bind address for the API server. Binds to loopback by default. Set to `0.0.0.0` to explicitly opt in to exposing the API on all interfaces (e.g. Docker, where the container boundary provides isolation) — the API has no authentication, and a warning is logged whenever the bind address is not loopback. |
+| `AUTOGUI_API_HOST` | `127.0.0.1` | Bind address for the API server. Binds to loopback by default. Set to `0.0.0.0` to explicitly opt in to exposing the API on all interfaces (e.g. Docker, where the container boundary provides isolation) — every route takes the GUI service key (`X-Service-Key`), and a warning is logged whenever the bind address is not loopback. |
 | `OPENWEBUI_BASE_URL` | `http://localhost:3000` | OpenWebUI base URL (used when `config.json` is absent). |
 | `OPENWEBUI_API_KEY` | _(empty)_ | API key for OpenWebUI (used when `config.json` is absent). |
 | `OPENWEBUI_MODEL` | _(empty)_ | Model ID to use (used when `config.json` is absent). |
@@ -133,13 +133,84 @@ Once the server is running, open:
 
 All responses include `"ok": true` on success or `"ok": false` with an `error` object on failure.
 
+## Authentication
+
+Every route except `GET /api/healthz` requires the GUI service key in the `X-Service-Key` header,
+compared as bytes with `hmac.compare_digest`. A missing or wrong key is `401` with
+`{"ok":false,"error":{"code":"Unauthorized"}}`. `/api/healthz` answers without a key, but only with
+`{"ok":true,"auth":"required"}`; the full details need the key.
+
+Host, Origin and `Sec-Fetch-Site` are checked on every path, the public ones included, and before the
+key: a non-loopback Host the config does not name is `403`, a `Sec-Fetch-Site: cross-site` request is
+`403`, and an Origin that is neither this server's own nor in `server.cors` is `403`.
+
+The key is a single line in `local-keys/service.key` at the repository root, mode 0600, gitignored.
+`GUI_SERVICE_KEY` holds it directly, `GUI_SERVICE_KEY_FILE` names a file, and otherwise this
+repository's file is used, then the `OSScreenObserver` checkout beside it.
+
+**Limit:** the key is a file, so a program running as the same user can read it. It stops a browser on
+another origin and a caller that cannot read the file; it does not stop the user's own processes.
+
+## Approvals
+
+A risky tool call waits for a person instead of running. `risk.py` classifies the call from its own
+context, never from screen text the model quotes back: `shell_run` and `desktop_launch` always; a file
+write; an unknown tool; a committing key (Enter, Delete, ctrl+Enter, alt+F4, cmd+q, ctrl+q,
+ctrl+shift+w, shift+Delete, Backspace); typing into a password field or a terminal; a click whose real
+target is named send, submit, delete, buy, pay and similar, including a browser selector like
+`#delete-account`; a coordinate click with no known element; browser navigation to another site.
+
+The context is the registry's own view: the marks a marked screenshot drew, the element it resolved
+for a click, the real active window, and the browser's real address. A typing or key call with none
+of those on record waits rather than acting blind.
+
+`safety.approval` is `risky` (default), `each` (every call waits) or `off`. A request can only make it
+stricter.
+
+A waiting call answers dispatch with `{"error":{"code":"waiting_approval",...}}`, and the loop emits an
+`approval_request` event carrying `approval_id`, `tool_name`, `args`, `reason` and `expires_at`. The
+arguments are masked: a long single token, a key, a password field's value.
+
+```
+GET  /api/approvals                     -> {"ok":true,"approvals":[...]}   oldest first, masked
+POST /api/task/{task_id}/approve        {"approval_id":..., "approved":bool}
+```
+
+`POST /api/task/{task_id}/approve` is the only answer route, and its body is exactly those two fields.
+A missing field or a non-bool `approved` is 422; an unknown or already answered `approval_id` is 409.
+Nothing defaults to a decision and nothing takes "the oldest". Allowing runs the call through the
+normal dispatch path (dry-run, action scope and the tool's own checks are applied again) and returns
+its result. A denied call runs nothing and the model is told. A call no one answers within 10 minutes
+is denied, and the model is told.
+
+A waiting call carries `waiting_approval` with `approval_id`, `tool_name`, `args` (masked), `reason`
+and `expires_at`, and the loop emits an `approval_request` step with the same fields.
+
+## Pause, resume, stop, redirect
+
+```
+POST /api/task/{task_id}/pause      -> {"ok":true,"status":"paused"}
+POST /api/task/{task_id}/resume     -> {"ok":true,"status":"running"}
+POST /api/task/{task_id}/stop       -> {"ok":true,"status":"cancelled"}   terminal
+POST /api/task/{task_id}/redirect   {"text":"..."}                        400 when blank
+```
+
+A pause stops the loop after the step it is in, never mid-tool-call. A redirect's text becomes the next
+user turn: the loop takes it once and clears it. Stop is terminal and drops a running model call.
+
 ---
 
 ### GET /api/healthz
 
 Liveness probe. Always returns `200 OK` if the server is running.
 
-**Response**
+Without the service key it says only that one is required, so a healthcheck can use it:
+
+```json
+{"ok": true, "auth": "required"}
+```
+
+With `X-Service-Key` it gives the full details:
 
 ```json
 {
