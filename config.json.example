@@ -150,5 +150,19 @@
       "tree_min_depth": 1,
       "tree_max_chars": 4000
     }
+  },
+  // Push-to-talk speech input. Off until you turn it on: no microphone, no model, no key.
+  // See docs/voice-design.md. Change `hotkey` (one key plus modifiers, or null for none) and
+  // nothing else to move it; the TUI, the server and any client share this one block.
+  "voice": {
+    "enabled": false,
+    "hotkey": "ctrl+shift+a",
+    "engine": "sherpa-onnx",
+    "model_dir": null,
+    "language": "en",
+    "max_seconds": 60,
+    "mode": "press",
+    "submit": "send",
+    "sound": true
   }
 }

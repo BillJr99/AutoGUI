@@ -1268,10 +1268,51 @@ No configuration is needed.
                                           //   {dry_run, would_execute} instead of running
     "allowed_apps": [],                  // Restrict GUI actions to these apps; empty = unrestricted
     "blocked_window_titles": [],         // Regex patterns; matching active window blocks GUI tools
-    "fs_write_snapshot_dir": ""           // Non-empty path = back up files before fs_write overwrite
+    "fs_write_snapshot_dir": ""           // Non-empty path = back up files before fs_write overwrite,
+  "voice": {
+    "enabled": false,                     // Off until you turn it on: nothing installs or records
+    "hotkey": "ctrl+shift+a",             // One key plus modifiers, or null for no hotkey
+    "engine": "sherpa-onnx",              // "sherpa-onnx" (streaming) or "vosk"
+    "model_dir": null,                    // Where models are cached; null = your config directory
+    "language": "en",                     // Model language
+    "max_seconds": 60,                    // Hard stop on one recording, seconds
+    "mode": "press",                      // "press" = press once to start, pause/second press stops; "hold" = hold to talk
+    "submit": "send",                     // "send" = go straight to the agent; "show" = land in the input box
+    "sound": true                         // Start/stop tone, because AutoGUI is usually behind another window
+  }
   }
 }
 ```
+
+### Voice input (push-to-talk)
+
+Set `"voice": {"enabled": true}` and press **Ctrl+Shift+A** (change `voice.hotkey`). The chord is one key
+plus at least one modifier; `null` disables the hotkey. Nothing installs, downloads, records or registers a
+key until that flag is on.
+
+Transcription runs locally: **Sherpa-ONNX** by default, **Vosk** when sherpa-onnx will not install. A small
+English streaming model is downloaded into your config directory on first use (its own licence named there,
+with the size shown and a yes/no prompt); nothing ships in the repository. Audio stays in memory and is
+dropped at the end of the turn; only the text survives, and only if you send it.
+
+The sentence enters through the same path as typed text, so the pause/stop machinery, the disabled-input
+guard and the visible log line all behave as usual. Escape during listening sends nothing; a silent or empty
+transcription sends nothing; `submit: "show"` puts the words in the input box instead of sending.
+
+Where the hotkey works:
+
+| Platform | Sees the chord while AutoGUI is behind | Root? |
+|---|---|---|
+| Windows | yes, unless the app offers its own (Chrome binds Ctrl+Shift+A to tab search) | no |
+| macOS | yes, after you grant Accessibility permission | no |
+| Linux/X11 | no: the grab takes it | no |
+| Linux/Wayland | nothing to grab. Use `POST /api/voice/toggle`, a desktop shortcut, Automator, or an Apple Shortcut | n/a |
+| WSL (WSLg) | microphone works; global keys belong to Windows, so use `/api/voice/toggle` | n/a |
+
+`/api/voice/toggle` starts and stops a turn from whatever your desktop's shortcut mechanism can call, which
+is the supported route on Wayland and WSL where no userspace global key exists. Both it and
+`/api/voice/transcribe` require the service key already needed on `/api/*`; neither ever submits a task, and
+`transcribe` returns text only (capped at 25 MB and 120 s).
 
 ---
 

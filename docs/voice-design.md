@@ -43,13 +43,41 @@ Both stay optional dependencies in `requirements-voice.txt`, auto-installed only
 `voice.enabled=true`, mirroring how `pytesseract` and `playwright` are handled today
 (`tools.auto_install_*`).
 
-Model acquisition: download on first run into the user's config directory, never into the repo, with a
-one-line message naming the URL and size. No model ships in the tree.
+Model acquisition: download on first run into the user's config directory, never into the repo. Rules:
+
+- HTTPS only, a pinned URL and model version, and a **sha256 checked before use**: a hash mismatch deletes
+  the file and reports, never loads.
+- the **model's own licence** is named in the README (Sherpa's are CC-BY-4.0 or Apache 2.0 per bundle;
+  Vosk's models are Apache 2.0), not just the engine's.
+- the size is shown and the user must say yes the first time; a failure leaves no half-written file.
+- prefer a small int8 English streaming model; slice 2 measures the int8 against the fp32 bundle for
+  load time and latency and keeps the smaller one.
 
 ## Hotkey
 
-`keyboard` (MIT) registers a global hotkey on Windows, macOS and Linux X11, and is the smallest
-dependency that works on all three. Two honest limitations, to be stated in the README rather than hidden:
+`pynput` (LGPL-3.0) registers a global hotkey on Windows, macOS and Linux X11 without root: its own
+limitation page lists the backends as `darwin`, `win32`, `xorg` (default on Linux) and `uinput`
+(root, keyboards only). `keyboard` is out for this feature: its README states "Linux (requires sudo)"
+and "experimental OS X support", and it reads `/dev/input` directly, so it would make AutoGUI need root,
+which it must never do. Native calls remain the fallback (`RegisterHotKey` on Windows, `XGrabKey` on
+X11) if pynput's listener proves unreliable on a given machine.
+
+What happens to the keypress: with pynput the hotkey is **not** suppressed, because the library's listener
+reports events but cannot swallow them. On Windows and macOS that means Ctrl+Shift+A still reaches the
+front window, which matters because Chrome binds it to tab search; AutoGUI must say so in the README and
+give the one line to change `voice.hotkey`. On X11 pynput uses `XGrabKey`, whose `owner_events=False`
+default delivers the event only to the grabbing client while the grab is active, so the front app does
+not see it there. Per-platform wording in the README:
+
+| Platform | Sees the chord | Root? |
+|---|---|---|
+| Windows | yes, unless the app offers its own | no |
+| macOS | yes (needs Accessibility permission) | no |
+| Linux/X11 | no, the grab takes it | no |
+| Linux/Wayland | nothing to grab: report unavailable | n/a |
+| WSL (WSLg) | microphone yes; global keys are owned by Windows, so report unavailable | n/a |
+
+Two more limitations, stated in the README rather than hidden:
 
 - **Linux Wayland**: no global hotkeys from userspace. Detect Wayland and report "not available on this
   session" rather than failing silently. AutoGUI already documents X11-only automation for the same reason.
@@ -77,12 +105,33 @@ Add a `voice` block, following the existing `safety`/`tools` pattern in `config.
   "model_dir": null,
   "language": "en",
   "max_seconds": 60,
-  "push_to_talk": true
+  "mode": "press",
+  "submit": "send",
+  "sound": true
 }
 ```
 
-Validation: `hotkey` matches the chord grammar or is `null`; `engine` is one of the two names;
-`max_seconds` is 5..300. Unknown keys are rejected, as elsewhere.
+`mode` is `"press"` (the default, Bill's "when pressed listens": one press starts, and it ends on a
+pause, a second press, or `max_seconds`) or `"hold"` (hold to talk, release to stop). `submit` is `"send"`
+(the default: the sentence goes straight to the agent) or `"show"` (it lands in the input box for editing).
+`sound` turns the short start/stop tone on or off. Validation: `hotkey` matches the chord grammar or is
+`null`; `engine` is one of the two names; `max_seconds` is 5..300; `mode` and `submit` are the two values
+above. Unknown keys are rejected, as elsewhere.
+
+## Noticing, cancelling, submitting
+
+AutoGUI is normally behind another window, so the sign must be audible as well as visible: a short start
+tone and stop tone (`voice.sound`, off on request), plus the TUI status line. No voice, no sound: silent
+failures are the failure mode this avoids.
+
+Submission rules, one place:
+
+- `submit: "send"` (default): the sentence goes to the agent as if typed.
+- `submit: "show"`: it lands in `#input-bar` for editing, and nothing is sent until Enter.
+- Escape during or after listening cancels and sends nothing.
+- silence, or a transcription that comes back empty, sends nothing.
+- a busy agent behaves exactly as typed text: the sentence is visible in the conversation, queued by the
+  existing machinery, and never dropped.
 
 ## Recording and transcription
 
@@ -92,6 +141,16 @@ events onto it with `call_soon_threadsafe` so no audio callback touches the even
 `max_seconds`. Recognition runs on a worker thread: feed frames to the online recognizer, keep the last
 partial text, and emit `{text, final}` through an async callback. Stop on key release, or on a VAD
 silence threshold, or on `max_seconds`.
+
+Speed budget, because the value of the feature is latency and the model is the risk:
+
+- the model loads in the background at start when `voice.enabled` is true, and stays loaded;
+- the sign is shown first, then the microphone opens, and it closes when the turn ends (never open
+  while idle);
+- targets measured by a test that prints both numbers: the start sign within **100 ms** of the press,
+  and the final text within **1 s** of the end of a 5 s sentence.
+
+A worker thread runs recognition so the event loop never waits on audio.
 
 Failure paths, each with a visible outcome rather than a traceback over the layout (the TUI already
 bridges stderr into the conversation, `tui/app.py:_install_log_handler`): no device found, no model,
@@ -104,11 +163,27 @@ by setting the `#input-bar` value and calling the same handler the Enter key tri
 (`handle_input`, `tui/app.py:232`), after clearing the field. That reuses the disabled-input guard, the
 log line, and the Textual worker, so voice cannot bypass the pause/stop machinery.
 
+Because AutoGUI is usually **not** the window in front, a global hotkey cannot be the only way in:
+`POST /api/voice/toggle` (service key required) starts or stops a listening turn from whatever the
+desktop's own shortcut mechanism calls. That is how a GNOME/KDE custom keyboard shortcut, an Automator
+quick action, or an Apple Shortcut reaches it on Wayland and WSL, where no userspace global key exists.
+The endpoint is idempotent by turn: a second call while listening stops it, exactly like a second press.
+
+WSL specifics, to say plainly in the README: WSLg exposes the microphone to Linux apps, so recording
+works; the Windows desktop owns global keys, so neither `keyboard` nor `pynput` can grab one inside WSL,
+and the toggle endpoint is the supported path there.
+
 For the REST surface the brief asks for `POST /api/voice/transcribe` taking raw audio bytes and
 returning `{text, final}`. That endpoint runs the same recorder/recognizer with the bytes as the buffer,
 so the server can serve a client without a keyboard. It never submits a task itself: the caller posts the
 text to `/api/task` exactly as a typed message does. Auth is the service key already required on
-`/api/*`, so no new trust boundary.
+`/api/*`, so no new trust boundary. The endpoint caps input at 25 MB and 120 s, and refuses anything
+larger with 413 rather than buffering it.
+
+Privacy: audio never reaches disk and never appears in a log. Recording stays in the ring buffer, which
+is dropped when the turn ends; only the transcribed text is kept, and only if the user sends it. No
+waveform, no path, no raw bytes in an exception message. A test asserts that: run a turn with logging
+captured and assert neither the buffer nor any byte of audio appears in the record.
 
 ## Files
 
@@ -123,7 +198,8 @@ api.py                   POST /api/voice/transcribe
 tui/app.py               hotkey wiring, insertion via handle_input, status line
 tests/test_voice*.py     config validation, chord parse, recorder buffer, engine fake, endpoint auth
 requirements-voice.txt   optional deps, commented install lines per platform
-README.md                the feature, both engine tradeoffs, Wayland/macOS limits
+README.md                the feature, both engine tradeoffs, hotkey table, Wayland/WSL/macOS limits,
+                         the one line to enable it, and that voice.enabled stays false until set
 ```
 
 Tests use a fake recognizer and a synthetic buffer; no test needs a microphone or a model download.
@@ -139,6 +215,10 @@ Tests use a fake recognizer and a synthetic buffer; no test needs a microphone o
 
 Slice 2 lands the visible behaviour on a stubbed engine, so slices 3-4 swap real implementations without
 touching the insertion path again.
+
+`voice.enabled` stays `false`: nothing installs, downloads, records or registers a key until the user
+turns it on. The README shows the single line (`"voice": {"enabled": true}`), and the setup wizard asks
+the question when it walks a new user through tools and safety.
 
 ## Risks
 

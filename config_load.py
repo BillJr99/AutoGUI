@@ -41,6 +41,12 @@ def load_config(path: str) -> dict:
             )
     with p.open() as f:
         cfg = json.load(f)
+
+    # Voice settings are validated here, at load, so a typo in config.json fails at startup with the key
+    # named rather than as an unexplained error when a hotkey is pressed.  The validated block replaces
+    # the raw one; voice/config.py owns defaults and validation.
+    from voice.config import load_voice_config
+    cfg["voice"] = load_voice_config(cfg)
     return cfg
 
 
