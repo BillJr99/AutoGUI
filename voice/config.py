@@ -26,7 +26,16 @@ ENGINES = ("sherpa-onnx", "vosk")
 MODES = ("press", "hold")
 SUBMITS = ("send", "show")
 
-_MODIFIERS = ("ctrl", "control", "shift", "alt", "option", "cmd", "command", "meta", "win", "super")
+_ALIASES = {
+    "control": "ctrl",
+    "option": "alt",
+    "command": "cmd",
+    "meta": "cmd",
+    "win": "cmd",
+    "windows": "cmd",
+    "super": "cmd",
+}
+_MODIFIERS = ("ctrl", "shift", "alt", "cmd")
 # A hotkey is one to three modifiers and exactly one key: ctrl+shift+a, alt+f12, ctrl+space.
 _HOTKEY = re.compile(
     r"^(?P<mods>(?:(?:" + "|".join(sorted(_MODIFIERS)) + r")\+)+)"
@@ -37,8 +46,17 @@ _HOTKEY = re.compile(
 
 
 def normalize_hotkey(raw: str) -> str:
-    """Lowercase a chord and drop empty pieces, so ``Ctrl++Shift+A`` still parses."""
-    return "+".join(part.strip().lower() for part in raw.split("+") if part.strip())
+    """Lowercase a chord, fold modifier aliases and drop empty pieces.
+
+    Aliases are folded first so ``ctrl+control+a`` is one repeated modifier and is refused rather than
+    counted as two distinct ones.
+    """
+    parts = []
+    for part in raw.split("+"):
+        part = part.strip().lower()
+        if part:
+            parts.append(_ALIASES.get(part, part))
+    return "+".join(parts)
 
 
 def validate_hotkey(raw: Any) -> str | None:

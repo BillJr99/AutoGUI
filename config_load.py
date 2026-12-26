@@ -42,11 +42,14 @@ def load_config(path: str) -> dict:
     with p.open() as f:
         cfg = json.load(f)
 
-    # Voice settings are validated here, at load, so a typo in config.json fails at startup with the key
-    # named rather than as an unexplained error when a hotkey is pressed.  The validated block replaces
-    # the raw one; voice/config.py owns defaults and validation.
-    from voice.config import load_voice_config
-    cfg["voice"] = load_voice_config(cfg)
+    # Voice is optional, so a bad block must not stop AutoGUI: name the setting, leave voice off with the
+    # documented defaults, and start.  A bad value elsewhere still raises as before.
+    from voice.config import DEFAULTS, load_voice_config
+    try:
+        cfg["voice"] = load_voice_config(cfg)
+    except ValueError as error:
+        print(f"AutoGUI: ignoring the voice settings ({error}); voice input stays off.")
+        cfg["voice"] = dict(DEFAULTS)
     return cfg
 
 

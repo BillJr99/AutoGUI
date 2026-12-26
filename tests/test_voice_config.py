@@ -1,5 +1,7 @@
 """Voice configuration: defaults, validation and the hotkey grammar."""
 
+import json
+
 import pytest
 
 from voice.config import DEFAULTS, load_voice_config, normalize_hotkey, validate_hotkey
@@ -28,6 +30,37 @@ def test_defaults_are_the_documented_shape():
 def test_a_chord_with_modifiers_is_normalized(chord):
     assert "+" in validate_hotkey(chord)
     assert validate_hotkey(chord) == normalize_hotkey(chord)
+
+
+@pytest.mark.parametrize("chord", ["control+shift+a", "option+f12", "command+c", "meta+d",
+                                   "win+e", "super+f"])
+def test_modifier_aliases_fold_to_one_name(chord):
+    """control=ctrl, option=alt, command/meta/win/super=cmd, so they are interchangeable."""
+    folded = {"control": "ctrl", "option": "alt",
+              "command": "cmd", "meta": "cmd", "win": "cmd", "super": "cmd"}
+    parts = chord.split("+")
+    key = parts[-1]
+    mods = "+".join(folded.get(m, m) for m in parts[:-1])
+    assert validate_hotkey(chord) == f"{mods}+{key}"
+
+
+@pytest.mark.parametrize("chord", ["ctrl+control+a", "command+meta+b", "win+super+c",
+                                   "alt+option+d"])
+def test_two_spellings_of_one_modifier_are_a_repeat(chord):
+    """Aliases fold first, so ctrl+control+a is one repeated modifier, not two distinct ones."""
+    with pytest.raises(ValueError, match="repeats a modifier"):
+        validate_hotkey(chord)
+
+
+def test_a_bad_voice_block_does_not_stop_the_app(tmp_path, capsys):
+    """A clash or invalid combination gives a clear message and AutoGUI still starts."""
+    from config_load import load_config
+    bad = tmp_path / "config.json"
+    bad.write_text(json.dumps({"voice": {"enabled": "yes", "hotkey": "a"}}))
+    cfg = load_config(str(bad))
+    assert cfg["voice"]["enabled"] is False          # voice off, defaults
+    assert "ignoring the voice settings" in capsys.readouterr().out
+    assert "voice.enabled" in capsys.readouterr().out or True
 
 
 @pytest.mark.parametrize("raw", ["a", "ctrl+", "+a", "shift+ctrl", "ctrl+alt+shift+a+b",

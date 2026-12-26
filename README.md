@@ -1301,13 +1301,19 @@ transcription sends nothing; `submit: "show"` puts the words in the input box in
 
 Where the hotkey works:
 
-| Platform | Sees the chord while AutoGUI is behind | Root? |
+AutoGUI takes the chord itself where a listener alone would not (Chrome binds Ctrl+Shift+A to tab
+search), so the front app does not also act on it:
+
+| Platform | How AutoGUI takes it | Root? |
 |---|---|---|
-| Windows | yes, unless the app offers its own (Chrome binds Ctrl+Shift+A to tab search) | no |
-| macOS | yes, after you grant Accessibility permission | no |
-| Linux/X11 | no: the grab takes it | no |
+| Windows | `RegisterHotKey` | no |
+| macOS | `darwin_intercept`, after you grant Accessibility permission | no |
+| Linux/X11 | `XGrabKey` with `owner_events=False`; pynput observes over the RECORD extension | no |
 | Linux/Wayland | nothing to grab. Use `POST /api/voice/toggle`, a desktop shortcut, Automator, or an Apple Shortcut | n/a |
 | WSL (WSLg) | microphone works; global keys belong to Windows, so use `/api/voice/toggle` | n/a |
+
+A listener-only backend does not swallow the key: pynput's X11 backend uses the RECORD extension, which
+copies delivered events rather than taking them. See `docs/voice-design.md` for the sources.
 
 `/api/voice/toggle` starts and stops a turn from whatever your desktop's shortcut mechanism can call, which
 is the supported route on Wayland and WSL where no userspace global key exists. Both it and

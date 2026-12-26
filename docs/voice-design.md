@@ -1,6 +1,6 @@
 # autogui-voice-1226, slice 0: design
 
-Written by omp-tmp7. Branch `feat/voice-prompt`, base `feat/gui-suite` at `2afb7e3`.
+Branch `feat/voice-prompt`.
 
 ## What the feature is
 
@@ -13,7 +13,7 @@ client that calls `/api/task`. This design keeps one code path for all three.
 
 ## Engine comparison
 
-Every engine was checked against the brief's five constraints: runs offline, MIT/Apache or BSD, small,
+Every engine was checked against the lane brief's five constraints: runs offline, MIT/Apache or BSD, small,
 streaming or near-real-time, global hotkey on Windows/macOS/Linux/X11.
 
 | Engine | Licence | Small model | Streaming API | Notes |
@@ -62,20 +62,27 @@ and "experimental OS X support", and it reads `/dev/input` directly, so it would
 which it must never do. Native calls remain the fallback (`RegisterHotKey` on Windows, `XGrabKey` on
 X11) if pynput's listener proves unreliable on a given machine.
 
-What happens to the keypress: with pynput the hotkey is **not** suppressed, because the library's listener
-reports events but cannot swallow them. On Windows and macOS that means Ctrl+Shift+A still reaches the
-front window, which matters because Chrome binds it to tab search; AutoGUI must say so in the README and
-give the one line to change `voice.hotkey`. On X11 pynput uses `XGrabKey`, whose `owner_events=False`
-default delivers the event only to the grabbing client while the grab is active, so the front app does
-not see it there. Per-platform wording in the README:
+What happens to the keypress, per backend, from pynput's documentation and source (read here, not run):
+its listener observes events and does **not** swallow them.
 
-| Platform | Sees the chord | Root? |
-|---|---|---|
-| Windows | yes, unless the app offers its own | no |
-| macOS | yes (needs Accessibility permission) | no |
-| Linux/X11 | no, the grab takes it | no |
-| Linux/Wayland | nothing to grab: report unavailable | n/a |
-| WSL (WSLg) | microphone yes; global keys are owned by Windows, so report unavailable | n/a |
+| Platform | Backend | How it observes | Takes the chord? |
+|---|---|---|---|
+| Windows | `win32` | a low-level hook (`_util/win32.py`) | only if `win32_event_filter` calls `suppress_event`; otherwise the front app sees it too |
+| macOS | `darwin` | Quartz event tap | only if you pass `darwin_intercept`; otherwise the app sees it too |
+| Linux/X11 | `xorg` | the **RECORD** extension (`_util/xorg.py`), not `XGrabKey` | no: RECORD copies delivered events to the recorder, it does not take them |
+
+So AutoGUI takes the chord itself where that matters, because Chrome binds Ctrl+Shift+A to tab search:
+
+- Windows: register with `RegisterHotKey` first and keep the listener for observation; a registered hotkey
+  is delivered to AutoGUI and not to the front window.
+- Linux/X11: `XGrabKey` with `owner_events=False`, which delivers the event only to the grabbing client
+  while the grab is up.
+- macOS: pass `darwin_intercept`.
+
+Sources read: the pynput FAQ (`pynput.readthedocs.io/en/latest/faq.html`) for `darwin_intercept`, the
+keyboard docs for `win32_event_filter`/`suppress_event`, and `lib/pynput/_util/xorg.py` for the RECORD
+context (issue #691 notes the extension may be absent). Nothing here has been run on a real desktop;
+slice 4 tests the outcome on whatever machine it runs on. The README carries a short table for users.
 
 Two more limitations, stated in the README rather than hidden:
 
@@ -111,7 +118,7 @@ Add a `voice` block, following the existing `safety`/`tools` pattern in `config.
 }
 ```
 
-`mode` is `"press"` (the default, Bill's "when pressed listens": one press starts, and it ends on a
+`mode` is `"press"` (the default, "press once to start", one press starts, and it ends on a
 pause, a second press, or `max_seconds`) or `"hold"` (hold to talk, release to stop). `submit` is `"send"`
 (the default: the sentence goes straight to the agent) or `"show"` (it lands in the input box for editing).
 `sound` turns the short start/stop tone on or off. Validation: `hotkey` matches the chord grammar or is
@@ -173,7 +180,7 @@ WSL specifics, to say plainly in the README: WSLg exposes the microphone to Linu
 works; the Windows desktop owns global keys, so neither `keyboard` nor `pynput` can grab one inside WSL,
 and the toggle endpoint is the supported path there.
 
-For the REST surface the brief asks for `POST /api/voice/transcribe` taking raw audio bytes and
+For the REST surface this design calls for `POST /api/voice/transcribe` taking raw audio bytes and
 returning `{text, final}`. That endpoint runs the same recorder/recognizer with the bytes as the buffer,
 so the server can serve a client without a keyboard. It never submits a task itself: the caller posts the
 text to `/api/task` exactly as a typed message does. Auth is the service key already required on
