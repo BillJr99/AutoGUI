@@ -217,6 +217,50 @@ def test_wrong_key_is_401(client):
     assert r.json()["error"]["code"] == "Unauthorized"
 
 
+def test_a_key_made_by_the_script_is_accepted_and_a_wrong_one_refused(tmp_path, monkeypatch):
+    """The round trip: the script's key opens the gate, a changed byte does not.
+
+    The script is run for real in a throwaway repository (the fixture's made-up file is deleted), and
+    the resulting key is fed to the same HTTP gate as every other key, so a future change to either
+    side cannot drift apart unnoticed.
+    """
+    root = tmp_path / "roundtrip"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / ".gitignore").write_text("/local-keys/\n", encoding="utf-8")
+    # The generator resolves the repository from its own location (--root overrides that), so run
+    # the real script by absolute path even though the command's working directory is the new repo.
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "generate_service_key.py"),
+         "--root", str(root)],
+        cwd=root, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    path = root / "local-keys" / "service.key"
+    key = path.read_bytes()
+
+    # The server must read that very file. GUI_SERVICE_KEY (the key itself) outranks the path, and an
+    # earlier test in the same session may have left it set, so both are controlled here.
+    monkeypatch.delenv("GUI_SERVICE_KEY", raising=False)
+    monkeypatch.setenv("GUI_SERVICE_KEY_FILE", str(path))
+    api_module._SERVER_KEY = None
+    client = TestClient(api_module.app, raise_server_exceptions=True, headers={"Host": "localhost"})
+
+    r = client.get("/api/tools", headers={sk.HEADER: key})
+    assert r.status_code != 401, (r.status_code, r.json())
+    assert r.status_code == 200, (r.status_code, r.json())
+
+    wrong = bytes(b ^ 0x20 for b in key)
+    r = client.get("/api/tools", headers={sk.HEADER: wrong})
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "Unauthorized"
+
+    # A newline after the key is admitted (the file ends with one, and reading it verbatim is the
+    # documented way to send it); only a different key is refused.
+    padded = key + b"\n"
+    r = client.get("/api/tools", headers={sk.HEADER: padded})
+    assert r.status_code == 200, (r.status_code, r.json())
+
+
 def test_the_browser_checks_run_before_the_key(client):
     """A cross-site request is refused without the key, so the checks run first."""
     r = client.get("/api/tools", headers={"Sec-Fetch-Site": "cross-site"})

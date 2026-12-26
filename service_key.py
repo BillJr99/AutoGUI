@@ -110,10 +110,15 @@ def ensure_key(root: Path | None = None, *, siblings: tuple[str, ...] = SIBLING_
 
 
 def key_matches(provided: bytes | None, expected: bytes) -> bool:
-    """Constant-time compare of two keys as bytes."""
-    if not provided:
+    """Constant-time compare of two keys as bytes.
+
+    Surrounding whitespace is trimmed on both sides: the key lives in a file that ends with a newline,
+    and a caller that reads that file verbatim (the documented way) must still be admitted. A key is
+    never all whitespace, so trimming cannot turn an empty header into a match.
+    """
+    if not provided or not expected:
         return False
-    return hmac.compare_digest(provided, expected)
+    return hmac.compare_digest(provided.strip(), expected.strip())
 
 
 def key_permissions(path: Path) -> str:

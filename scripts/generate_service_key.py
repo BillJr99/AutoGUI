@@ -46,24 +46,33 @@ def make_key() -> str:
 
 
 def is_ignored(path: Path, root: Path) -> bool:
-    """True when git ignores this path, or when git cannot answer and .gitignore names it."""
+    """True only when git says this path is ignored.
+
+    ``check-ignore`` rc 0 is ignored, rc 1 is *not* ignored: that is a real answer and it must refuse.
+    The text of .gitignore is never a substitute — a negated rule or a tracked key file would pass it.
+    Only when git cannot answer at all (no git, not a repository) does the .gitignore text decide.
+    """
     try:
         result = subprocess.run(
             ["git", "-C", str(root), "check-ignore", "--quiet", str(path)],
             capture_output=True,
         )
     except OSError:
-        return False
-    if result.returncode == 0:
-        return True
-    if result.returncode == 1:
-        # not ignored; fall back to reading .gitignore, since a worktree can hide .git
         try:
             text = (root / ".gitignore").read_text(encoding="utf-8")
         except OSError:
             return False
         return IGNORE_LINE in text
-    return False
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    # git could not answer (not a repository, no .git): fall back to the text.
+    try:
+        text = (root / ".gitignore").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return IGNORE_LINE in text
 
 
 def gitignore_has_local_keys(root: Path) -> bool:
@@ -92,11 +101,33 @@ def ensure_gitignore(root: Path) -> None:
         handle.write(f"{IGNORE_LINE}\n")
 
 
+
+
+
 def write_key(path: Path, key: str) -> None:
+    """Write *key* as one line, mode 0600, through a temporary file.
+
+    The key lands by ``os.replace`` on a file created 0600, so a pre-existing
+    0644 file, a symlink, or a reader in between never holds or intercepts it.
+    A symlink at *path* is refused: ``os.replace`` would replace the link itself,
+    and the target would be untouched, so the caller would believe a key was
+    written where it was not.
+    """
+    if path.is_symlink():
+        sys.exit(f"refusing to write: {path} is a symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as handle:
-        handle.write(key + "\n")
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(key + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     try:
         os.chmod(path, 0o600)
     except OSError as exc:                                   # Windows and odd filesystems
@@ -130,6 +161,13 @@ def main(argv: list[str] | None = None) -> int:
         print(describe(path))
         return 0
 
+    # A key git would track is refused before anything else, including the "an
+    # existing key stays" path: a tracked key file must not be looked at as
+    # though it were safe.  --copy-from is exempt: it takes a key over, and it
+    # checks the same thing itself before it writes.
+    if args.copy_from is None and is_ignored(path, root) is False:
+        sys.exit(f"refusing to write: git does not ignore {RELATIVE.as_posix()}")
+
     if args.copy_from:
         source = Path(args.copy_from).expanduser().resolve()
         if not source.is_file():
@@ -152,8 +190,6 @@ def main(argv: list[str] | None = None) -> int:
         # .gitignore must already carry the rule; appending it here would make the refusal unreachable
         sys.exit(f"refusing to write: {root / '.gitignore'} does not name {IGNORE_LINE}")
     ensure_gitignore(root)
-    if not is_ignored(path, root):
-        sys.exit(f"refusing to write: git does not ignore {RELATIVE.as_posix()}")
     write_key(path, make_key())
     print(describe(path))
     return 0
