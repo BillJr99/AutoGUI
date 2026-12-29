@@ -82,3 +82,24 @@ async def test_same_title_needs_correct_focused_uid(desktop, uid):
     result = await desktop.activate_window(title="editor")
     assert result["success"] is (uid == "a")
     desktop._ps.assert_not_awaited()
+
+
+@pytest.mark.parametrize("snapshot", [
+    None, {}, {"windows": []}, {"windows": [None]},
+    {"windows": [{"window_uid": "a", "focused": "false"}]},
+    {"ok": False, "windows": [{"window_uid": "a", "focused": True}]},
+])
+async def test_unconfirmed_uid_never_falls_back_to_matching_title(desktop, snapshot):
+    observer = desktop._screen_observer
+    observer.bring_to_foreground.return_value = {
+        "success": True, "window": "Editor A", "window_uid": "a",
+    }
+    observer.get_windows.return_value = snapshot
+    desktop.get_active_window = AsyncMock(return_value={
+        "found": True, "window": {"title": "Editor A"},
+    })
+    result = await desktop.activate_window(title="Editor")
+    assert result["success"] is False
+    desktop.get_active_window.assert_not_awaited()
+    observer.bring_to_foreground.assert_awaited_once()
+    desktop._ps.assert_not_awaited()

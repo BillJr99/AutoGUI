@@ -884,8 +884,13 @@ class DesktopBackend:
         resolved = result.get("window") or title
         if uid and hasattr(self._screen_observer, "get_windows"):
             snapshot = await self._screen_observer.get_windows()
-            windows = (snapshot or {}).get("windows") or []
-            if not any(w.get("focused") and w.get("window_uid") == uid for w in windows):
+            if not isinstance(snapshot, dict) or snapshot.get("ok", True) is not True:
+                return failure
+            windows = snapshot.get("windows")
+            if not isinstance(windows, list) or not any(
+                isinstance(w, dict) and w.get("focused") is True and w.get("window_uid") == uid
+                for w in windows
+            ):
                 return failure
         else:
             current = await self.get_active_window()

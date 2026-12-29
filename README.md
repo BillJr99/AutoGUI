@@ -982,7 +982,9 @@ returns an error without clicking the title bar. The polling follows
 [pywinauto's bounded wait pattern](https://github.com/pywinauto/pywinauto/blob/46b1b0ae8b6cc1a5cb066ada7f88e44677231a47/pywinauto/timings.py#L326).
 
 For title requests through OSScreenObserver, AutoGUI checks the focused
-window UID. Older observers that only report a title use a case-insensitive
+window UID from the `focused` entry in `/api/windows`. If that lookup
+fails, a matching title cannot establish the window's identity.
+Older observers that only report a title use a case-insensitive
 comparison that tolerates whitespace differences. A missing reply stops
 the action. Refresh the window list before deciding what to do next.
 
