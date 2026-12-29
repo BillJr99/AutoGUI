@@ -540,11 +540,9 @@ class WindowsBackend(DesktopBackend):
         """Bring a window to the foreground — same logic as WSLBackend."""
         if not any([title, pid, app, window_id]):
             return {"error": "Provide at least one of: title, pid, app, window_id"}
-        if self._screen_observer is not None and title:
-            result = await self._screen_observer.bring_to_foreground(window_title=title)
-            if result is not None and result.get("success"):
-                return {"success": True, "method": "screen_observer",
-                        "window": result.get("window", title)}
+        if (title and not (window_id or pid) and self._screen_observer is not None
+                and getattr(self._screen_observer, "enabled", True)):
+            return await self._activate_observed_title(title)
 
         target = {"id": window_id, "pid": pid, "title": title, "app": app}
         target_b64 = base64.b64encode(json.dumps(target).encode("utf-8")).decode("ascii")
@@ -563,8 +561,11 @@ class WindowsBackend(DesktopBackend):
             "[WinFocus]::ShowWindowAsync($h, 9) | Out-Null\n"
             "Start-Sleep -Milliseconds 100\n"
             "[WinFocus]::SetForegroundWindow($h) | Out-Null\n"
-            "Start-Sleep -Milliseconds 150\n"
-            "$fg = [WinFocus]::GetForegroundWindow()\n"
+            "for ($i = 0; $i -lt 5; $i++) {\n"
+            "    Start-Sleep -Milliseconds 100\n"
+            "    $fg = [WinFocus]::GetForegroundWindow()\n"
+            "    if ($fg -eq $h) { break }\n"
+            "}\n"
             "$r = New-Object WinFocus+RECT\n"
             "[WinFocus]::GetWindowRect($h, [ref]$r) | Out-Null\n"
             "[PSCustomObject]@{\n"
@@ -588,12 +589,7 @@ class WindowsBackend(DesktopBackend):
             if not result.get("found"):
                 return {"error": "No window found matching the given criteria"}
             if not result.get("active"):
-                cx = result.get("x", 0) + result.get("width", 200) // 2
-                cy = result.get("y", 0) + 15
-                click_r = await self.click(cx, cy)
-                if not click_r.get("error"):
-                    result["active"] = True
-                    result["method"] = "click_fallback"
+                return {**result, "success": False, "error": "Window focus was not confirmed"}
             return {"success": True, **result}
         except json.JSONDecodeError:
             return {"error": f"activate_window: unexpected output: {stdout!r}"}

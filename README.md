@@ -973,6 +973,25 @@ agent to call them at the right beats (preflight up front, predicate
 check before STEP_DONE, etc.) rather than the extension running them
 implicitly.
 
+### Confirming window focus on Windows and WSL
+
+Pass a window ID or process ID when several windows share a title.
+The native backend requests focus once and checks the foreground handle
+up to five times over half a second. If Windows declines, the action
+returns an error without clicking the title bar. The polling follows
+[pywinauto's bounded wait pattern](https://github.com/pywinauto/pywinauto/blob/46b1b0ae8b6cc1a5cb066ada7f88e44677231a47/pywinauto/timings.py#L326).
+
+For title requests through OSScreenObserver, AutoGUI checks the focused
+window UID. Older observers that only report a title use a case-insensitive
+comparison that tolerates whitespace differences. A missing reply stops
+the action. Refresh the window list before deciding what to do next.
+
+Run `pytest tests/test_activation_confirmation.py` for emulated focus changes.
+
+These tests follow [Cua's action support guide](https://github.com/trycua/cua/blob/7b3b65763f50e3db9f159539959598ff110b9765/libs/cua-driver/docs/action-support.md)
+by checking effects in a controlled fixture. The target checks draw on
+[Hermes computer input handling](https://github.com/NousResearch/hermes-agent/blob/b0f071ddd9998a78116cf9cadaceb3826ee70388/tools/computer_use/cua_backend_input.py).
+
 ## Test harness
 
 AutoGUI ships with three test tiers, plus a Docker-based runner that
