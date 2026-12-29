@@ -874,6 +874,33 @@ class DesktopBackend:
             }
         return bundle
 
+    async def _activate_observed_title(self, title: str) -> dict:
+        """Read back focus once. Older observers expose only a title."""
+        result = await self._screen_observer.bring_to_foreground(window_title=title)
+        failure = {"success": False, "error": "Observer window focus was not confirmed"}
+        if not result or not result.get("success"):
+            return failure
+        uid = result.get("window_uid")
+        resolved = result.get("window") or title
+        if uid and hasattr(self._screen_observer, "get_windows"):
+            snapshot = await self._screen_observer.get_windows()
+            if not isinstance(snapshot, dict) or snapshot.get("ok", True) is not True:
+                return failure
+            windows = snapshot.get("windows")
+            if not isinstance(windows, list) or not any(
+                isinstance(w, dict) and w.get("focused") is True and w.get("window_uid") == uid
+                for w in windows
+            ):
+                return failure
+        else:
+            current = await self.get_active_window()
+            actual = (current.get("window") or {}).get("title") or ""
+            if (not current.get("found") or title.casefold() not in resolved.casefold()
+                    or actual.casefold().split() != resolved.casefold().split()):
+                return failure
+        return {"success": True, "method": "screen_observer", "window": resolved,
+                "window_uid": uid}
+
     async def activate_window(
         self,
         title: str = "",
