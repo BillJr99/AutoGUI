@@ -1290,9 +1290,53 @@ No configuration is needed.
     "allowed_apps": [],                  // Restrict GUI actions to these apps; empty = unrestricted
     "blocked_window_titles": [],         // Regex patterns; matching active window blocks GUI tools
     "fs_write_snapshot_dir": ""           // Non-empty path = back up files before fs_write overwrite
+  },
+  "voice": {
+    "enabled": false,                     // Off until you turn it on: nothing installs or records
+    "hotkey": "ctrl+shift+a",             // One key plus modifiers, or null for no hotkey
+    "engine": "sherpa-onnx",              // "sherpa-onnx" (streaming) or "vosk"
+    "model_dir": null,                    // Set a local model directory before enabling voice
+    "language": "en",                     // Reserved. Choose a model for your language.
+    "max_seconds": 60,                    // Hard stop in seconds (number from 5 to 300)
+    "mode": "press",                      // "press" = press once to start, pause/second press stops; "hold" = hold to talk
+    "submit": "show",                     // "send" = go straight to the agent; "show" = land in the input box
+    "sound": true                         // Reserved for start and stop tones
   }
 }
 ```
+
+### Voice input (push-to-talk)
+
+Voice input is off by default. Set `voice.enabled` to `true` and point `voice.model_dir` at a local
+streaming model for your selected engine. The default engine is Sherpa-ONNX. To use Vosk instead,
+set `voice.engine` to `"vosk"`. AutoGUI keeps microphone audio in memory. Sent text goes through
+the same agent and history settings as a typed message.
+
+Install the optional packages with `python -m pip install pynput sounddevice sherpa-onnx`.
+For Vosk, replace `sherpa-onnx` with `vosk` in that command. The Sherpa streaming model folder
+must contain `tokens.txt`, `encoder.onnx`, `decoder.onnx` and `joiner.onnx`. AutoGUI does
+not download a model.
+
+The default shortcut is **Ctrl+Shift+A**. The foreground app may also receive those keys. Set `voice.hotkey` to a different chord such as
+`"ctrl+space"` if another application uses it. Set it to `null` to disable the shortcut.
+If the shortcut cannot register, check keyboard permissions and whether your desktop supports
+global shortcuts. On Linux, use an X11 session. The shortcut cannot register on Wayland.
+
+With `voice.mode` set to `"press"`, press the shortcut once to start and again to stop.
+The app loads the local model once in the background after registering the shortcut. Each recording
+uses a new stream. The microphone stays closed until you press the shortcut.
+With `"hold"`, keep the keys down while speaking. Wait for **Listening** before you speak.
+Press **Escape** to discard a recording. Recording stops after a pause or at `voice.max_seconds`,
+even if the microphone stops supplying audio.
+
+By default, `voice.submit` is `"show"`. Review the transcript in the input box and press
+Enter to send it. Set `voice.submit` to `"send"` only if you want to send a transcript
+automatically when the input is empty and available. If you already have a draft or the agent is busy, the transcript stays
+in the input box for review. Cancelling or recording silence leaves your draft alone.
+
+[Try voice input with a microphone](docs/voice-real-test.md) for the first time using
+`"show"` to review the transcript before sending. If a voice setting is invalid, AutoGUI
+reports the setting at startup and leaves voice off.
 
 ---
 

@@ -80,6 +80,7 @@ class AgentTUIActionsMixin(_Base):
         _tool_names: list[str]
 
         # Provided by AgentTUIRenderMixin / AgentTUI.
+        def cancel_voice_turn(self) -> None: ...
         def _update_status(self, text: str) -> None: ...
         def watch_status_text(self, value: str) -> None: ...
         def _uninstall_log_handler(self) -> None: ...
@@ -252,6 +253,10 @@ class AgentTUIActionsMixin(_Base):
         second pause request makes the agent stop after the step it is in, and the third hands the
         session over. The state machine decides; this only reports it.
         """
+        if getattr(self, "_voice_loading", None) or getattr(self, "_voice_state", None) == "listening":
+            self.cancel_voice_turn()
+            self.status_text = "Voice input cancelled."
+            return
         log = self.query_one("#conversation", RichLog)
         if not (self._active_task and self._active_task.state in (WorkerState.PENDING, WorkerState.RUNNING)):
             return
