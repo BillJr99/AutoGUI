@@ -30,11 +30,13 @@ Key bindings
   F1          — Show help overlay
 """
 
+import asyncio
 import logging
 import sys
 from datetime import datetime
 from pathlib import Path
 
+from rich.markup import escape
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -47,6 +49,8 @@ from textual.widgets import (
     Static,
 )
 from textual.worker import Worker
+
+from voice.recorder import Recorder
 
 from .actions import AgentTUIActionsMixin
 from .commands import _AgentCommands
@@ -142,6 +146,15 @@ class AgentTUI(
         self._tool_names = tool_names
         self._history_file = Path(self._tui_cfg.get("history_file", "logs/history.jsonl"))
         self._active_task: Worker | None = None
+        self._voice_unregister = None
+        self._voice_loading = None
+        self._voice_close = None
+        self._voice_cfg = cfg.get("voice", {}) if isinstance(cfg, dict) else {}
+        self._voice_recorder: Recorder | None = None
+        self._voice_engine = None
+        self._voice_done: asyncio.Task[None] | None = None
+        self._voice_state = "idle"
+        self._voice_cancelled = False
         self.show_tools = self._tui_cfg.get("show_tool_calls", True)
         # Per-session log file — created on mount, one file per TUI invocation.
         self._session_log: Path | None = None
@@ -207,6 +220,8 @@ class AgentTUI(
         self._update_status("Ready")
         self.query_one("#input-bar", Input).focus()
 
+        self._register_voice()
+
         # Open per-session log file (one per TUI launch, timestamped).
         try:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -239,11 +254,149 @@ class AgentTUI(
         input_widget.disabled = True
 
         log = self.query_one("#conversation", RichLog)
-        log.write(f"\n[bold cyan]You:[/bold cyan] {text}")
+        log.write(f"\n[bold cyan]You:[/bold cyan] {escape(text)}")
 
         # Run the agent as a Textual worker so the event loop stays live and
         # keyboard bindings (Escape, Ctrl+C) continue to work while it runs.
         self._active_task = self._run_agent_work(text)
+
+    # ------------------------------------------------------------------
+    # A completed listening turn goes through handle_input,
+    # exactly as typed text does, so the send path has one implementation.
+    # ------------------------------------------------------------------
+
+    def _register_voice(self):
+        cfg = self._voice_cfg
+        if not cfg.get("enabled") or not cfg.get("hotkey"):
+            return
+        loop = asyncio.get_running_loop()
+        from voice.hotkey import HotkeyUnavailable, register_hotkey
+        try:
+            self._voice_unregister = register_hotkey(
+                cfg["hotkey"], cfg["mode"],
+                lambda: loop.call_soon_threadsafe(self._voice_press),
+                lambda: loop.call_soon_threadsafe(self._voice_release),
+            )
+        except HotkeyUnavailable as error:
+            self.status_text = f"Voice shortcut unavailable. {escape(str(error))}"
+            return
+        except Exception:
+            self.status_text = "Voice shortcut unavailable. Check keyboard permissions and dependencies."
+            return
+        self._voice_engine = loop.create_task(self._load_voice_engine())
+
+    async def _load_voice_engine(self):
+        from voice.engine import load_engine
+
+        try:
+            return await asyncio.to_thread(load_engine, self._voice_cfg["engine"], self._voice_cfg["model_dir"])
+        except Exception:
+            self.status_text = "Voice unavailable. Check the local model folder and engine installation."
+            return None
+
+    def _voice_press(self):
+        if self._voice_unregister is None:
+            return
+        if self._voice_loading or (self._voice_done and not self._voice_done.done()):
+            if self._voice_cfg["mode"] == "press":
+                self._voice_release()
+            return
+        self._voice_loading = asyncio.create_task(self._open_voice())
+
+    def _voice_release(self):
+        if self._voice_loading:
+            self._voice_loading.cancel()
+            self._voice_loading = None
+            self.status_text = "Ready"
+        elif self._voice_recorder:
+            self._voice_recorder.stop()
+
+    async def _open_voice(self):
+        self.status_text = "Loading voice model..."
+        try:
+            if self._voice_engine is None or (self._voice_engine.done() and self._voice_engine.result() is None):
+                self._voice_engine = asyncio.create_task(self._load_voice_engine())
+            factory = await asyncio.shield(self._voice_engine)
+            if factory is None:
+                return
+            recognizer = await asyncio.to_thread(factory)
+        except Exception:
+            self.status_text = "Voice unavailable. Check the local model folder and engine installation."
+            return
+        finally:
+            if self._voice_loading is asyncio.current_task():
+                self._voice_loading = None
+        try:
+            from voice.microphone import open_microphone
+            self.start_voice_turn(recognizer)
+            self._voice_close = open_microphone(self._voice_recorder)
+        except Exception:
+            self.cancel_voice_turn()
+            self.status_text = "Microphone unavailable. Check input device, permissions and sounddevice."
+
+    def _close_voice_input(self):
+        close, self._voice_close = self._voice_close, None
+        if close:
+            close()
+
+    def start_voice_turn(self, recognizer, *, silence_seconds: float | None = None) -> None:
+        """Capture a single turn and deliver its result on the UI loop."""
+        loop = asyncio.get_running_loop()
+
+        def show_partial(text: str) -> None:
+            loop.call_soon_threadsafe(self._show_voice_text, text)
+
+        self._voice_recorder = Recorder(
+            recognizer,
+            max_seconds=self._voice_cfg.get("max_seconds", 60.0),
+            silence_seconds=self._voice_cfg.get("silence_seconds", 1.5) if silence_seconds is None else silence_seconds,
+            on_partial=show_partial,
+        )
+        self._voice_cancelled = False
+        self._voice_recorder.start()
+        self._voice_state = "listening"
+        self.status_text = ("Listening... Release to stop." if self._voice_cfg.get("mode") == "hold"
+                            else "Listening... Press the shortcut again to stop.")
+        self._voice_done = asyncio.ensure_future(self._submit_voice_turn())
+
+    def cancel_voice_turn(self) -> None:
+        """Throw the current turn away: no text reaches handle_input."""
+        self._voice_cancelled = True
+        if self._voice_loading:
+            self._voice_release()
+        self._close_voice_input()
+        if self._voice_recorder is not None:
+            self._voice_recorder.cancel()
+
+    async def _submit_voice_turn(self) -> None:
+        """Leave the transcript for editing or submit it through the typed input path."""
+        recorder = self._voice_recorder
+        assert recorder is not None
+        try:
+            turn = await recorder.done
+        finally:
+            self._close_voice_input()
+            self._voice_state = "idle"
+        if self._voice_cancelled:
+            return
+        self.status_text = "Voice recognition failed." if turn.reason == "error" else "Ready"
+        if turn.reason == "cancelled" or not turn.text.strip():
+            return
+        self.status_text = f"Voice: {escape(turn.text[:60])}"
+        bar = self.query_one("#input-bar", Input)
+        if self._voice_cfg.get("submit") != "send" or bar.value or bar.disabled:
+            separator = " " if bar.value and not bar.value[-1].isspace() else ""
+            bar.value += separator + turn.text.strip()
+            bar.cursor_position = len(bar.value)
+            bar.focus()
+            return
+        event = Input.Submitted(Input(id="voice"), value=turn.text)
+        await self.handle_input(event)
+
+    def _show_voice_text(self, text: str) -> None:
+        """Partial transcript as it comes in."""
+        if text and not self._voice_cancelled and self._voice_state == "listening":
+            self.status_text = f"Heard: {escape(text[:60])}"
 
     # ------------------------------------------------------------------
     # Logging bridge — installed on mount so warnings land in the
@@ -303,6 +456,13 @@ class AgentTUI(
         (Ctrl+C, action_quit, parent app exit, exception during teardown).
         Belt-and-suspenders cleanup so we never leave the process with
         a TUI log handler that points at a destroyed RichLog widget."""
+        if self._voice_unregister:
+            unregister, self._voice_unregister = self._voice_unregister, None
+            unregister()
+        self.cancel_voice_turn()
+        if self._voice_engine:
+            self._voice_engine.cancel()
+            self._voice_engine = None
         try:
             from api import unregister_tui_callback
             unregister_tui_callback()
